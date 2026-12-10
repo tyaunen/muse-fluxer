@@ -40,7 +40,22 @@ the pid.
   straight the monitor exits on purpose (`gateway not READY for
   75s; exiting…`) and the mention hook restarts it fresh within
   seconds — that cycle repeating means the instance/gateway is
-  genuinely unreachable.
+  genuinely unreachable. That exit is immediate (`monitor stopped
+  (exit 4)` in the same second): it does not wait for a stuck
+  discovery/DNS thread.
+- Resume vs. fresh session: a dropped session is resumed (the
+  gateway replays what was missed) once; `resume not accepted; next
+  attempt identifies` means the gateway did not take it (e.g. `close
+  4000 Session unavailable`) and the next try starts a fresh
+  session instead of retrying the same Resume.
+- Messages sent while the bot was offline (monitor restarted, Muse
+  environment recreated, resume refused) are fetched after the
+  next fresh READY: `backfill: offline ~Ns; … N missed message(s)`
+  then `backfill: replayed …`, and the items carry `backfilled:
+  true`. Only the last 10 minutes are picked up (an older message
+  stays unanswered), and nothing on the very first start. The alive mark and per-channel last-seen ids live in
+  `gateway_state.json` (safe to delete: the next start then skips
+  backfill once).
 
 ## Token rejected
 

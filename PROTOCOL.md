@@ -108,6 +108,8 @@ items from non-bot authors, which always get the directory
 regardless of `may_generate`; never on non-owner DMs or bot
 authors), `history` (≤8),
 `participants`, `follow_up`, `burst` + `burst_fragments`,
+`backfilled` (true when the message was sent while the bot was
+offline and fetched over REST after a fresh gateway session),
 `watches` summary, `settings` card (effective values + speaker;
 never_share as a count only), `settings_command`/`settings_summary`
 (`!settings`), `reminder`/`watch` (fires), `queued_at`, and the

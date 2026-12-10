@@ -30,7 +30,7 @@ deserves an answer:
  "history": [{"id": "...", "author": "name", "author_id": "...",
               "bot": false, "text": "...", "ts": "..."}],
  "participants": [{"name": "name", "id": "...", "bot": false}],
- "follow_up": false, "burst": false,
+ "follow_up": false, "burst": false, "backfilled": false,
  "author_bot": false, "owner_dm": false,
  "owner_command": false, "owner_command_nonce": "..." | null,
  "owner_command_expires_at": 1234567890 | null,
@@ -141,6 +141,10 @@ deserves an answer:
 - `burst: true`: the author sent several rapid fragments; `content`
   is all of them joined oldest-first and `burst_fragments` lists the
   ones after the first. Read it as one message.
+- `backfilled: true`: the message was sent while the bot was offline
+  and picked up after it reconnected, so `timestamp` may be minutes
+  old. Answer it normally; a brief word about the late reply is fine
+  when the delay is noticeable.
 - Attachments: the monitor already downloaded the triggering
   message's files (bounded; originals listed in `attachments`).
   `media` entries are viewable images on local disk — open each
