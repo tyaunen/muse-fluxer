@@ -24,3 +24,4 @@ update_notice.json
 update_request.json
 .seen-watchdog-hook
 plugins/*.py
+gateway_state.json

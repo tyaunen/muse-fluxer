@@ -169,6 +169,9 @@ UPDATE_NOTICE_PATH = os.path.join(PKG_DIR, "update_notice.json")
 UPDATE_REQUEST_PATH = os.path.join(PKG_DIR, "update_request.json")
 PID_PATH = os.path.join(PKG_DIR, "monitor.pid")
 LOG_PATH = os.path.join(PKG_DIR, "monitor.log")
+# When the gateway was last known alive + per-channel newest message
+# id seen; read after a fresh READY to backfill what was missed.
+GATEWAY_STATE_PATH = os.path.join(PKG_DIR, "gateway_state.json")
 MEDIA_DIR = os.path.join(PKG_DIR, "media")
 GENERATED_DIR = os.path.join(PKG_DIR, "generated")
 
@@ -250,6 +253,25 @@ GATEWAY_HEARTBEAT_FACTOR = 0.9
 # No gateway traffic (Heartbeat ACK or any event) for this many
 # heartbeat intervals after READY -> half-open socket, reconnect.
 GATEWAY_ACK_STALE_INTERVALS = 1.5
+# Missed-message backfill after a fresh session (READY, not RESUMED):
+# nothing replays what was sent while the bot was offline (process
+# restart, Muse environment recreated, failed resume), so it is
+# fetched over REST and fed through handle_message.
+BACKFILL_MAX_AGE_SECS = 600        # never pick up anything older: a
+                                   # long outage (Muse's environment
+                                   # idles out until someone talks to
+                                   # it) is better left unanswered than
+                                   # answered out of the blue
+BACKFILL_SLACK_SECS = 30           # also re-check just before the
+                                   # last alive mark (staged, unqueued
+                                   # bursts die with the process)
+BACKFILL_MAX_CHANNELS = 30         # channels fetched per backfill
+BACKFILL_PAGE = 50                 # messages per REST page
+BACKFILL_MAX_PAGES = 4             # pages per channel
+BACKFILL_GUILD_WAIT_SECS = 3       # let GUILD_CREATEs land after READY
+GATEWAY_STATE_FLUSH_SECS = 15      # alive mark / watermark write rate
+GATEWAY_STATE_MAX_CHANNELS = 200   # watermarks kept (least recent out)
+SNOWFLAKE_EPOCH_MS = 1420070400000  # Fluxer snowflake epoch
 
 
 def gateway_backoff_delay(attempt, jitter=None):
@@ -270,6 +292,43 @@ def gateway_not_ready_expired(not_ready_since, now, limit=None):
     if limit is None:
         limit = GATEWAY_NOT_READY_LIMIT_SECS
     return (now - not_ready_since) >= limit
+
+
+def snowflake_time(snowflake):
+    """Creation time (epoch seconds) encoded in a Fluxer snowflake,
+    or None."""
+    try:
+        return ((int(snowflake) >> 22) + SNOWFLAKE_EPOCH_MS) / 1000.0
+    except (TypeError, ValueError):
+        return None
+
+
+def _snowflake_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def backfill_select(messages, after_id, since, until):
+    """The messages a backfill should replay: newer than `after_id`
+    (the channel's last seen id; None = unknown) and created inside
+    [since, until] (epoch seconds), oldest first. Pure, for tests."""
+    floor = _snowflake_int(after_id)
+    picked = {}
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        mid = _snowflake_int(msg.get("id"))
+        if mid is None or (floor is not None and mid <= floor):
+            continue
+        created = _parse_iso(msg.get("timestamp"))
+        if created is None:
+            created = snowflake_time(mid)
+        if created is None or created < since or created > until:
+            continue
+        picked[mid] = msg
+    return [picked[k] for k in sorted(picked)]
 DEFAULT_INSTANCE = "https://fluxer.app"
 USER_AGENT = "muse-fluxer/0.1 (Muse personal agent bot)"
 OWNER_COMMAND_TTL_SECS = 900       # owner_command_nonce lifetime
@@ -604,6 +663,11 @@ class FluxerAPI:
     def get_guild(self, guild_id):
         return self.request(
             "GET", "/guilds/%s" % guild_id, None, timeout=15)
+
+    def list_private_channels(self):
+        """GET /v1/users/@me/channels: open DMs and group DMs."""
+        return self.request(
+            "GET", "/users/@me/channels", None, timeout=15)
 
     def fetch_history(self, channel_id, before_id, limit=HISTORY_LIMIT):
         """GET /v1/channels/{id}/messages?limit=&before= (newest first).
@@ -1160,6 +1224,9 @@ def _item_from_message(msg, kind, follow_up_only=False, trigger=None):
         "burst": False,
         "burst_fragments": [],
         "queued_at": int(time.time()),
+        # True when this was fetched after an outage instead of
+        # arriving live: the worker may be answering late.
+        "backfilled": bool(msg.get("backfilled")),
     }
 
 
@@ -3097,6 +3164,21 @@ class Monitor:
         # the gateway has continuously not been ready (None = ready).
         self._gateway_healthy = False
         self._gateway_not_ready_since = None
+        # Resume bookkeeping, kept on self so a session that ends in
+        # an exception still reports what to do next: the session to
+        # resume, or (None, None) to identify.
+        self._resume = (None, None)
+        # Backfill bookkeeping (gateway_state.json, loaded by
+        # gateway_loop): last time the gateway was alive (epoch),
+        # newest message id seen per channel, ids handled by this
+        # process (gateway and backfill must not handle one twice).
+        self._alive_at = None
+        self._channel_marks = OrderedDict()
+        self._gstate_dirty = False
+        self._gstate_flushed = time.monotonic()
+        self._seen_ids = OrderedDict()
+        self._seen_lock = threading.Lock()
+        self._backfill_lock = threading.Lock()
         self._proactive_cache = None
         self._proactive_cache_key = None
         # Ops (Phase 6): plugins, telemetry, update check.
@@ -5487,6 +5569,273 @@ class Monitor:
                 log("ops tick error: %s" % type(e).__name__)
             self.stop.wait(1.0)
 
+    # -- missed-message backfill ---------------------------------------
+    def _load_gateway_state(self):
+        state = read_json(GATEWAY_STATE_PATH, {})
+        if not isinstance(state, dict):
+            state = {}
+        alive = state.get("alive_at")
+        self._alive_at = float(alive) \
+            if isinstance(alive, (int, float)) else None
+        marks = []
+        for cid, mark in (state.get("channels") or {}).items() \
+                if isinstance(state.get("channels"), dict) else ():
+            if isinstance(mark, dict) \
+                    and _snowflake_int(mark.get("last_id")) is not None:
+                marks.append((mark.get("at") or 0, str(cid), mark))
+        marks.sort(key=lambda m: m[0])
+        with self._seen_lock:
+            self._channel_marks = OrderedDict(
+                (cid, mark) for _at, cid, mark in marks)
+        self._gstate_flushed = time.monotonic()
+        self._gstate_dirty = False
+
+    def _note_alive(self):
+        self._alive_at = time.time()
+        self._gstate_dirty = True
+        self._maybe_flush_gateway_state()
+
+    def _note_seen(self, msg):
+        """Record a message as handled by this process and advance its
+        channel's watermark. False when it was already handled (a
+        resume replay, or the gateway and a backfill both had it)."""
+        if not isinstance(msg, dict) or not msg.get("id"):
+            return True
+        mid = str(msg["id"])
+        cid = str(msg.get("channel_id") or "")
+        with self._seen_lock:
+            if mid in self._seen_ids:
+                return False
+            self._seen_ids[mid] = None
+            while len(self._seen_ids) > 5000:
+                self._seen_ids.popitem(last=False)
+            if not cid:
+                return True
+            mark = self._channel_marks.pop(cid, None) or {}
+            prev = _snowflake_int(mark.get("last_id"))
+            new = _snowflake_int(mid)
+            if new is not None and (prev is None or new > prev):
+                mark["last_id"] = mid
+            if msg.get("channel_type") is not None:
+                mark["type"] = msg.get("channel_type")
+            if msg.get("guild_id"):
+                mark["guild_id"] = str(msg["guild_id"])
+            mark["at"] = int(time.time())
+            if mark.get("last_id"):
+                self._channel_marks[cid] = mark
+            while len(self._channel_marks) > GATEWAY_STATE_MAX_CHANNELS:
+                self._channel_marks.popitem(last=False)
+            self._gstate_dirty = True
+        return True
+
+    def _maybe_flush_gateway_state(self, force=False):
+        now = time.monotonic()
+        if not force and (not self._gstate_dirty
+                          or now - self._gstate_flushed
+                          < GATEWAY_STATE_FLUSH_SECS):
+            return
+        self._gstate_flushed = now
+        self._gstate_dirty = False
+        with self._seen_lock:
+            data = {"alive_at": self._alive_at,
+                    "channels": dict(self._channel_marks)}
+        try:
+            write_json_atomic(GATEWAY_STATE_PATH, data, 0o600)
+        except OSError as e:
+            log("gateway state write failed (%s)" % type(e).__name__)
+
+    def _start_backfill(self, guild_ids):
+        """After a fresh READY: fetch what was sent while offline (from
+        the last alive mark, at most BACKFILL_MAX_AGE_SECS back) on a
+        thread, then replay it through handle_message on the loop."""
+        now = time.time()
+        since = self._alive_at
+        self._alive_at = now
+        self._gstate_dirty = True
+        if since is None:
+            log("backfill: no earlier alive mark (first run); skipped")
+            return
+        lower = max(since - BACKFILL_SLACK_SECS,
+                    now - BACKFILL_MAX_AGE_SECS)
+        if since < now - BACKFILL_MAX_AGE_SECS:
+            log("backfill: offline %.0fs; only the last %ds are "
+                "picked up" % (now - since, BACKFILL_MAX_AGE_SECS))
+        loop = asyncio.get_running_loop()
+        threading.Thread(
+            target=self._backfill,
+            args=(lower, now, now - since, list(guild_ids), loop),
+            name="backfill", daemon=True).start()
+
+    def _backfill(self, lower, until, gap, guild_ids, loop):
+        with self._backfill_lock:
+            try:
+                self._backfill_run(lower, until, gap, guild_ids, loop)
+            except Exception as e:
+                log("backfill failed (%s)" % type(e).__name__)
+
+    def _backfill_channels(self, guild_ids):
+        """{channel_id: (type, guild_id, newest message id or None)}
+        for every DM / group DM / guild text channel the bot can see,
+        plus watermarked channels the listings missed."""
+        found = OrderedDict()
+        try:
+            status, payload = self.api.list_private_channels()
+        except Exception:
+            status, payload = None, None
+        if status == 200 and isinstance(payload, list):
+            for ch in payload:
+                if isinstance(ch, dict) and ch.get("id") \
+                        and ch.get("type") in (1, 3):
+                    found[str(ch["id"])] = (
+                        ch["type"], None, ch.get("last_message_id"))
+        else:
+            log("backfill: DM channel list failed (%s)" % status)
+        for gid in guild_ids:
+            try:
+                status, payload = self.api.list_guild_channels(gid)
+            except Exception:
+                status, payload = None, None
+            if status != 200 or not isinstance(payload, list):
+                log("backfill: guild %s channel list failed (%s)"
+                    % (gid, status))
+                continue
+            for ch in payload:
+                if isinstance(ch, dict) and ch.get("id") \
+                        and ch.get("type") == 0:
+                    found[str(ch["id"])] = (
+                        0, str(gid), ch.get("last_message_id"))
+        with self._seen_lock:
+            marks = [(cid, dict(m)) for cid, m in
+                     self._channel_marks.items()]
+        for cid, mark in marks:
+            if cid not in found and mark.get("type") in (0, 1, 3):
+                found[cid] = (mark["type"], mark.get("guild_id"), None)
+        return found
+
+    def _backfill_fetch(self, channel_id, after_id, lower, until):
+        """Missed messages of one channel, oldest first: newest page
+        backwards until past the watermark / window (bounded)."""
+        out = []
+        before = None
+        for _page in range(BACKFILL_MAX_PAGES):
+            page = self.api.fetch_history(channel_id, before,
+                                          limit=BACKFILL_PAGE)
+            if not page:
+                break
+            out.extend(backfill_select(page, after_id, lower, until))
+            oldest = page[0]
+            oid = _snowflake_int(oldest.get("id"))
+            if len(page) < BACKFILL_PAGE or oid is None:
+                break
+            if after_id is not None \
+                    and oid <= (_snowflake_int(after_id) or 0):
+                break
+            when = _parse_iso(oldest.get("timestamp")) \
+                or snowflake_time(oid)
+            if when is None or when < lower:
+                break
+            before = oldest.get("id")
+        return out
+
+    def _backfill_run(self, lower, until, gap, guild_ids, loop):
+        if guild_ids:
+            self.stop.wait(BACKFILL_GUILD_WAIT_SECS)
+        if self.stop.is_set():
+            return
+        guild_ids = list(OrderedDict.fromkeys(
+            [str(g) for g in guild_ids] + list(self.guilds)))
+        channels = self._backfill_channels(guild_ids)
+        with self._seen_lock:
+            marks = {cid: m.get("last_id")
+                     for cid, m in self._channel_marks.items()}
+        todo = []
+        for cid, (ctype, gid, newest) in channels.items():
+            mark_id = marks.get(cid)
+            newest_id = _snowflake_int(newest)
+            if newest is not None and newest_id is not None:
+                if mark_id is not None \
+                        and newest_id <= (_snowflake_int(mark_id) or 0):
+                    continue  # nothing after what we already saw
+                if (snowflake_time(newest_id) or 0) < lower:
+                    continue  # quiet since before the outage
+            # DMs first: the owner's are what matters most.
+            todo.append((0 if ctype == 1 else 1, cid, ctype, gid,
+                         mark_id))
+        todo.sort(key=lambda t: t[0])
+        skipped = max(0, len(todo) - BACKFILL_MAX_CHANNELS)
+        recovered = {}
+        for _prio, cid, ctype, gid, mark_id in \
+                todo[:BACKFILL_MAX_CHANNELS]:
+            if self.stop.is_set():
+                return
+            for msg in self._backfill_fetch(cid, mark_id, lower, until):
+                msg["channel_id"] = str(msg.get("channel_id") or cid)
+                msg["channel_type"] = ctype
+                if gid:
+                    msg["guild_id"] = gid
+                msg["backfilled"] = True
+                recovered[str(msg["id"])] = msg
+        # The slack before the alive mark re-reads messages the last
+        # process may already have queued or answered. Drop those
+        # here: enqueue refuses a whole burst when any one of its
+        # messages is already known, so one stale message coalesced
+        # with the missed ones would lose all of them.
+        known = self._queued_or_answered_ids()
+        ordered = sorted((m for m in recovered.values()
+                          if str(m["id"]) not in known),
+                         key=lambda m: _snowflake_int(m["id"]) or 0)
+        log("backfill: offline ~%.0fs; %d of %d channel(s) fetched%s, "
+            "%d missed message(s)%s" % (
+                gap, len(todo) - skipped, len(channels),
+                " (%d over the cap skipped)" % skipped if skipped
+                else "", len(ordered),
+                " (+%d already queued/answered)"
+                % (len(recovered) - len(ordered))
+                if len(recovered) > len(ordered) else ""))
+        if ordered:
+            try:
+                loop.call_soon_threadsafe(self._deliver_backfill,
+                                          ordered)
+            except RuntimeError:
+                pass  # loop closed: shutting down
+
+    def _queued_or_answered_ids(self):
+        with FileLock():
+            state = read_json(STATE_PATH, {})
+            queue = read_json(QUEUE_PATH, [])
+        ids = {str(mid) for mid in (state.get("answered") or [])} \
+            if isinstance(state, dict) else set()
+        for item in queue if isinstance(queue, list) else []:
+            if not isinstance(item, dict):
+                continue
+            ids.add(str(item.get("message_id")))
+            for frag in item.get("burst_fragments") or []:
+                if isinstance(frag, dict):
+                    ids.add(str(frag.get("message_id")))
+        return ids
+
+    def _deliver_backfill(self, messages):
+        """On the gateway loop, like a live MESSAGE_CREATE: oldest
+        first, skipping anything the gateway already delivered."""
+        actions = {}
+        for msg in messages:
+            if self.stop.is_set():
+                break
+            if not self._note_seen(msg):
+                action = "already-seen"
+            else:
+                try:
+                    action = self.handle_message(msg)
+                except Exception as e:
+                    log("backfill handle failed (%s)"
+                        % type(e).__name__)
+                    action = "error"
+            action = str(action)
+            actions[action] = actions.get(action, 0) + 1
+        log("backfill: replayed %d message(s): %s" % (
+            len(messages), ", ".join(
+                "%s %d" % kv for kv in sorted(actions.items()))))
+
     # -- gateway side -------------------------------------------------
     async def _gateway_send(self, ws, payload):
         """One gateway send, time-bounded: a dead-but-not-reset
@@ -5514,6 +5863,7 @@ class Monitor:
     async def gateway_loop(self):
         import websockets  # only non-stdlib dependency
         self._gateway_loop = asyncio.get_running_loop()
+        self._load_gateway_state()
         session_id = None
         last_seq = None
         attempt = 0  # consecutive failures since last READY
@@ -5562,9 +5912,13 @@ class Monitor:
                     timeout=GATEWAY_CONNECT_TIMEOUT_SECS + 5)
                 try:
                     self._gateway_healthy = False
-                    session_id, last_seq = await self._gateway_session(
-                        ws, session_id, last_seq)
+                    self._resume = (session_id, last_seq)
+                    await self._gateway_session(ws, session_id, last_seq)
                 finally:
+                    # Read back even when the session raised: a stale
+                    # session id kept here is what looped Resume ->
+                    # 4000 "Session unavailable" for a minute.
+                    session_id, last_seq = self._resume
                     try:
                         await asyncio.wait_for(
                             connect.__aexit__(None, None, None),
@@ -5583,6 +5937,8 @@ class Monitor:
                 if self.stop.is_set():
                     break
                 failure = type(e).__name__
+                if isinstance(e, GatewayTimeout) and e.args:
+                    failure += ":%s" % e.args[0]
             # Session ended (cleanly or not): back off, then retry.
             # A session that reached READY resets the failure count;
             # connect-without-READY keeps backing off.
@@ -5638,6 +5994,7 @@ class Monitor:
         hello_at = None
         identified_at = None
         ready = False
+        resume_sent = False
         last_activity = session_started
         recv_task = None
 
@@ -5681,6 +6038,8 @@ class Monitor:
                     await self._gateway_close(ws)
                     break
                 last_activity = time.monotonic()
+                if ready:
+                    self._note_alive()
                 try:
                     payload = json.loads(raw)
                 except ValueError:
@@ -5702,6 +6061,7 @@ class Monitor:
                             "token": self.token,
                             "session_id": session_id,
                             "seq": last_seq}})
+                        resume_sent = True
                         log("gateway: resuming session")
                     else:
                         await self._identify(ws)
@@ -5722,10 +6082,17 @@ class Monitor:
                             user.get("username"), self.bot_id,
                             len((data or {}).get("guilds") or [])))
                         await self._publish_presence(ws)
+                        # A fresh session replays nothing: fetch what
+                        # was missed while offline.
+                        self._start_backfill(
+                            str(g["id"]) for g in
+                            (data or {}).get("guilds") or []
+                            if isinstance(g, dict) and g.get("id"))
                     elif event == "RESUMED":
                         ready = True
                         self._gateway_healthy = True
                         self._gateway_not_ready_since = None
+                        self._note_alive()
                         log("gateway: session resumed")
                         await self._publish_presence(ws)
                     elif event in ("GUILD_CREATE", "GUILD_SYNC"):
@@ -5743,7 +6110,8 @@ class Monitor:
                     elif event == "MESSAGE_CREATE":
                         # Fast and IO-free: cache + burst staging.
                         # burst_loop queues after the quiet wait.
-                        self.handle_message(data)
+                        if self._note_seen(data):
+                            self.handle_message(data)
                 elif op == 7:  # Reconnect: drop socket, resume on new one
                     log("gateway: reconnect requested")
                     await self._gateway_close(ws)
@@ -5761,6 +6129,15 @@ class Monitor:
                 # staleness proof; nothing else to do.
                 check_deadlines()
         finally:
+            # A Resume that never got RESUMED (4000 "Session
+            # unavailable", a timeout, a drop) is not retried: the
+            # next attempt identifies. Retrying cost ~15 s a round
+            # until the session expired into op 9 (lab: 62 s).
+            if resume_sent and not ready and session_id:
+                log("gateway: resume not accepted; next attempt "
+                    "identifies")
+                session_id, last_seq = None, None
+            self._resume = (session_id, last_seq)
             # For the disconnect log line: why/how long, so the
             # next outage is diagnosable from the log alone.
             self._last_gateway_close = (
@@ -5861,6 +6238,39 @@ def load_config_and_token():
     return config, token
 
 
+def _remove_pid_file():
+    try:
+        if read_json(PID_PATH, None) is None:
+            with open(PID_PATH, encoding="utf-8") as f:
+                if f.read().strip() == str(os.getpid()):
+                    os.unlink(PID_PATH)
+    except OSError:
+        pass
+
+
+def _exit_now(monitor, code):
+    """Exit at once, from inside the event loop. Leaving through
+    asyncio.run() first joins every default-executor thread — a
+    discovery or DNS lookup that outlived its wait_for() — unbounded
+    before Python 3.12 and up to 300 s after (lab, 2026-12-10: 33 s
+    between "not READY ...; exiting" and "monitor stopped"). The
+    hooks restart the monitor only once this process is gone."""
+    monitor.stop.set()
+    monitor._maybe_flush_gateway_state(force=True)
+    _remove_pid_file()
+    log("monitor stopped (exit %d)" % code)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
+async def _run_gateway(monitor):
+    try:
+        await monitor.gateway_loop()
+    except GatewayStuck:
+        _exit_now(monitor, 4)
+
+
 def main():
     try:
         config, token = load_config_and_token()
@@ -5892,26 +6302,21 @@ def main():
         log("plugin load failed (%s)" % type(e).__name__)
     exit_code = 0
     try:
-        asyncio.run(monitor.gateway_loop())
+        # GatewayStuck (not READY for GATEWAY_NOT_READY_LIMIT_SECS
+        # despite bounded retries) exits inside _run_gateway so the
+        # mention hook (5s) restarts a fresh monitor without waiting
+        # on asyncio.run() cleanup; the except below is a fallback.
+        asyncio.run(_run_gateway(monitor))
     except TokenRejected:
         exit_code = 3
     except GatewayStuck:
-        # Not READY for minutes despite bounded retries: exit so
-        # the mention hook (5s) restarts a fresh monitor. os._exit
-        # below, because a wedged discovery/DNS thread must not
-        # delay the exit this recovery depends on.
         exit_code = 4
     except KeyboardInterrupt:
         pass
     finally:
         monitor.stop.set()
-        try:
-            if read_json(PID_PATH, None) is None:
-                with open(PID_PATH, encoding="utf-8") as f:
-                    if f.read().strip() == str(os.getpid()):
-                        os.unlink(PID_PATH)
-        except OSError:
-            pass
+        monitor._maybe_flush_gateway_state(force=True)
+        _remove_pid_file()
     log("monitor stopped")
     if exit_code == 4:
         sys.stdout.flush()
