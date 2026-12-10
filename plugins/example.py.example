@@ -1,0 +1,22 @@
+"""Example muse-fluxer plugin (disabled: rename to example.py and
+turn on the plugins.enabled setting to use it).
+
+Annotates every queued item with its content length, and holds
+sends whose text contains the word "holdme" (a toy kill-switch).
+See plugins/README.md for the contract. Plugins can only veto,
+annotate and hold — never grant powers or mint nonces.
+"""
+
+
+def on_queue(item, ctx):
+    item = dict(item)
+    item["plugin"] = {"content_chars": len(item.get("content") or "")}
+    return item
+
+
+def on_send(outbox_entry, item, ctx):
+    text = outbox_entry.get("text") or ""
+    if "holdme" in text:
+        ctx["log"]("holding a send (example plugin)")
+        return False
+    return True
