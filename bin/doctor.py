@@ -260,11 +260,101 @@ def main(argv=None):
             problem("%s is not valid JSON" % name)
         else:
             ok("%s parses, mode 600" % name)
+    # Announcements: owner-configured targets + URL-only outbox.
+    try:
+        import fluxer_announcements as _fann
+        ann_config_path = os.path.join(CONFIG_DIR, "announcements.json")
+        if not os.path.exists(ann_config_path):
+            ok("announcements.json not created yet "
+               "(no scheduled announcements)")
+        else:
+            mode = stat.S_IMODE(os.stat(ann_config_path).st_mode)
+            with open(ann_config_path, encoding="utf-8") as f:
+                ann_config = _fann.clean_config(json.load(f))
+            enabled = [t for t in ann_config["targets"]
+                       if t["enabled"]]
+            if mode & 0o077:
+                problem("announcements.json is mode %o, should be 600"
+                        % mode)
+            else:
+                ok("announcements.json valid, mode 600 "
+                   "(%d target(s), %d enabled)"
+                   % (len(ann_config["targets"]), len(enabled)))
+        ann_outbox_path = os.path.join(
+            PKG_DIR, "announcement_outbox.json")
+        if not os.path.exists(ann_outbox_path):
+            ok("announcement_outbox.json not created yet "
+               "(fine before first announcement)")
+        else:
+            mode = stat.S_IMODE(os.stat(ann_outbox_path).st_mode)
+            with open(ann_outbox_path, encoding="utf-8") as f:
+                ann_store = _fann.clean_store(json.load(f))
+            pending = [e for e in ann_store["entries"]
+                       if e["status"] == "pending"]
+            if mode & 0o077:
+                problem("announcement_outbox.json is mode %o, "
+                        "should be 600" % mode)
+            else:
+                ok("announcement_outbox.json parses, mode 600 "
+                   "(%d entr%s, %d pending)"
+                   % (len(ann_store["entries"]),
+                      "y" if len(ann_store["entries"]) == 1 else "ies",
+                      len(pending)))
+    except Exception as e:
+        problem("announcement check failed (%s)" % type(e).__name__)
+    # Web-manga updates: owner config + registry/due state.
+    try:
+        import fluxer_manga as _fmanga
+        manga_config_path = os.path.join(CONFIG_DIR, "manga.json")
+        if not os.path.exists(manga_config_path):
+            ok("manga.json not created yet "
+               "(manga updates disabled)")
+        else:
+            mode = stat.S_IMODE(os.stat(manga_config_path).st_mode)
+            with open(manga_config_path, encoding="utf-8") as f:
+                manga_config = _fmanga.clean_config(json.load(f))
+            if mode & 0o077:
+                problem("manga.json is mode %o, should be 600"
+                        % mode)
+            elif manga_config is None:
+                problem("manga.json invalid (guild/channel/caps); "
+                        "manga updates disabled")
+            else:
+                ok("manga.json valid, mode 600 (guild %s, "
+                   "channel %s, enabled %s, caps %d/%d)" % (
+                       manga_config["guild_id"],
+                       manga_config["channel_id"],
+                       manga_config["enabled"],
+                       manga_config["max_per_person"],
+                       manga_config["max_total"]))
+        for name in ("manga_watches.json", "manga_due.json"):
+            path = os.path.join(PKG_DIR, name)
+            if not os.path.exists(path):
+                ok("%s not created yet (fine before first "
+                   "registration)" % name)
+                continue
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+            try:
+                with open(path, encoding="utf-8") as f:
+                    json.load(f)
+                parses = True
+            except ValueError:
+                parses = False
+            if mode & 0o077:
+                problem("%s is mode %o, should be 600"
+                        % (name, mode))
+            elif not parses:
+                problem("%s is not valid JSON" % name)
+            else:
+                ok("%s parses, mode 600" % name)
+    except Exception as e:
+        problem("manga check failed (%s)" % type(e).__name__)
     for name, seen in (("mention-watch.sh", ".seen-mention-watch"),
                        ("watch-due.sh", ".seen-watch-due"),
                        ("main-relay-watch.sh",
                         ".seen-main-relay-watch"),
-                       ("watchdog-hook.sh", ".seen-watchdog-hook")):
+                       ("watchdog-hook.sh", ".seen-watchdog-hook"),
+                       ("manga-due.sh", ".seen-manga-due")):
         path = os.path.join(PKG_DIR, "hooks", name)
         if not os.path.isfile(path):
             problem("hooks/%s missing" % name)

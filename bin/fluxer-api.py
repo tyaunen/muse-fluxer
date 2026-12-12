@@ -13,6 +13,7 @@ owner item (owner DM / owner guild mention / proactive slot):
   ... channels <guild_id>
   ... channel <channel_id>
   ... guild <guild_id>
+  ... roles <guild_id>
   ... dm <user_id> <text...>
 
 The nonce is validated (constant time, 15-minute expiry, bound to
@@ -29,7 +30,9 @@ Endpoints (docs.fluxer.com, verified 2026-12-11): post
 POST /v1/channels/{id}/messages, pin PUT
 /v1/channels/{id}/pins/{message_id}, read GET
 /v1/channels/{id}/messages, channels GET /v1/guilds/{id}/channels,
-channel GET /v1/channels/{id}, guild GET /v1/guilds/{id}, dm
+channel GET /v1/channels/{id}, guild GET /v1/guilds/{id},
+roles GET /v1/guilds/{id}/roles (id/position/name/permissions/
+managed only; verified 2026-12-12), dm
 POST /v1/users/@me/channels then post. The API base is discovered
 from the instance (/.well-known/fluxer), never hard-coded.
 
@@ -184,14 +187,14 @@ class Client:
                               headers, data)
 
 
-def _clean_line(text, marker):
+def _clean_line(text, marker, limit=500):
     """One read-output line: no line breaks, no marker, no
     <<< >>> lookalikes, bounded length."""
     text = str(text or "")
     text = text.replace(marker, "")
     text = re.sub(r"[\r\n\u2028\u2029]+", " ", text)
     text = text.replace("<<<", "< < <").replace(">>>", "> > >")
-    return text[:500]
+    return text[:limit]
 
 
 def format_read(messages, marker=None):
@@ -208,7 +211,7 @@ def format_read(messages, marker=None):
             _clean_line(msg.get("id"), marker),
             _clean_line(author.get("username") or "?", marker),
             _clean_line(author.get("id") or "?", marker),
-            _clean_line(msg.get("content"), marker)))
+            _clean_line(msg.get("content"), marker, limit=2000)))
     lines.append("<<<END UNTRUSTED FLUXER MESSAGES %s>>>" % marker)
     return "\n".join(lines)
 
@@ -278,7 +281,7 @@ def main(argv=None, transport=None, pkg_dir=None, config_dir=None,
             return fail("read <channel_id> [limit]")
         if len(args) == 2 and not args[1].isdigit():
             return fail("read limit must be a number")
-    elif command in ("channels", "channel", "guild"):
+    elif command in ("channels", "channel", "guild", "roles"):
         if len(args) != 1 or not _ID_OK.match(args[0]):
             return fail("%s <id>" % command)
     elif command == "dm":
@@ -379,6 +382,21 @@ def main(argv=None, transport=None, pkg_dir=None, config_dir=None,
                         channel.get("id"), channel.get("type"),
                         _clean_line(channel.get("name"), ""),
                         channel.get("parent_id")), file=out)
+            return 0
+        if command == "roles":
+            status, payload = client.request(
+                "GET", "/guilds/%s/roles" % args[0])
+            if status != 200 or not isinstance(payload, list):
+                return fail("roles failed (HTTP %d)" % status,
+                            code=1)
+            for role in payload:
+                if isinstance(role, dict):
+                    print("%s position=%s name=%s permissions=%s "
+                          "managed=%s" % (
+                              role.get("id"), role.get("position"),
+                              _clean_line(role.get("name"), ""),
+                              role.get("permissions"),
+                              role.get("managed")), file=out)
             return 0
         if command in ("channel", "guild"):
             path = ("/channels/%s" if command == "channel"

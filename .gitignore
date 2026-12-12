@@ -25,3 +25,12 @@ update_request.json
 .seen-watchdog-hook
 plugins/*.py
 gateway_state.json
+reaction_roles.json
+announcement_outbox.json
+manga_watches.json
+manga_due.json
+.seen-manga-due
+audit_baseline.json
+audit_state.json
+audit.log
+audit_backups/

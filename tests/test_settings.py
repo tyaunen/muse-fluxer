@@ -383,6 +383,53 @@ class EnqueueCardTest(SettingsBase):
                          "bot")
         self.assertFalse(self.queue()[2]["may_generate"])
 
+    def test_bot_role_tracking_and_role_mention_wake(self):
+        # Unknown until the bot's member object is seen.
+        self.assertIsNone(self.mon.bot_role_ids("3000"))
+        self.mon.note_guild({
+            "id": "3000", "properties": {"owner_id": "999"},
+            "roles": [{"id": "3000", "permissions": "0"}],
+            "members": [{"user": {"id": OTHER}, "roles": ["7999"]},
+                        {"user": {"id": BOT}, "roles": ["7000"]}]})
+        self.assertEqual(self.mon.bot_role_ids("3000"), {"7000"})
+        # A role mention queues through handle_message (burst staging).
+        result = self.mon.handle_message(msg(
+            id="1001", mentions=[], content="<@&7000> hi",
+            mention_roles=["7000"]), now=NOW)
+        self.assertNotEqual(result, "ignored")
+        # Member updates keep the set current; others' don't count.
+        self.mon.note_guild_member(
+            {"guild_id": "3000", "user": {"id": OTHER},
+             "roles": ["7001"]})
+        self.assertEqual(self.mon.bot_role_ids("3000"), {"7000"})
+        self.mon.note_guild_member(
+            {"guild_id": "3000", "user": {"id": BOT},
+             "roles": ["7001"]})
+        self.assertEqual(self.mon.bot_role_ids("3000"), {"7001"})
+        self.mon.bursts.due(NOW + 10)  # flush the staged burst
+        self.assertEqual(self.mon.handle_message(msg(
+            id="1002", mentions=[], content="<@&7000> hi again",
+            mention_roles=["7000"]), now=NOW + 10), "ignored")
+        # Role deletion drops it from the bot's set.
+        self.mon.note_guild_role(
+            {"guild_id": "3000", "role_id": "7001"}, deleted=True)
+        self.assertEqual(self.mon.bot_role_ids("3000"), set())
+
+    def test_bot_roles_rest_fallback(self):
+        calls = []
+
+        def fetch(guild_id):
+            calls.append(guild_id)
+            return 200, {"user": {"id": BOT}, "roles": ["7000"]}
+
+        self.mon.api.get_current_guild_member = fetch
+        result = self.mon.handle_message(msg(
+            id="1001", mentions=[], content="<@&7000> hi",
+            mention_roles=["7000"]), now=NOW)
+        self.assertNotEqual(result, "ignored")
+        self.assertEqual(calls, ["3000"])
+        self.assertEqual(self.mon.bot_role_ids("3000"), {"7000"})
+
     def test_media_gating_from_settings(self):
         self.set_setting("guild:3000", "media.who", "anyone")
         item = self.item(mid="m1")

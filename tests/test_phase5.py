@@ -244,6 +244,10 @@ class FluxerApiCliTest(Phase5Base):
                  "author": {"id": OTHER, "username": "someone"}},
                 {"id": "8", "content": "older",
                  "author": {"id": OWNER, "username": "owner"}}]
+        if url.endswith("/guilds/3000/roles"):
+            return 200, [{"id": "4000", "name": "member",
+                          "position": 1, "permissions": "0",
+                          "managed": False}]
         if url.endswith("/guilds/3000/channels"):
             return 200, [{"id": "2000", "type": 0,
                           "name": "general", "parent_id": None}]
@@ -297,6 +301,9 @@ class FluxerApiCliTest(Phase5Base):
         code, out, err = self.run_cli("channels", "3000")
         self.assertEqual(code, 0, err)
         self.assertIn("2000 type=0 name=general", out)
+        code, out, err = self.run_cli("roles", "3000")
+        self.assertEqual(code, 0, err)
+        self.assertIn("4000 position=1 name=member", out)
         code, out, err = self.run_cli("channel", "2000")
         self.assertEqual(code, 0, err)
         self.assertIn('"name": "general"', out)

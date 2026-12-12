@@ -105,11 +105,43 @@ indicator; answers may use `parts` (2-4 messages) and `reactions`
 (emoji on the reply_to message, react-only allowed). Each item's
 `trigger` ("mention" | "reply" | "name" | "follow_up" | "dm") says
 how it woke: calling the bot by name (setting `wake.names`,
-default ["muse"]; `wake.name`, default on) queues like a mention. Threading is
+default ["muse"]; `wake.name`, default on) queues like a mention,
+and so does
+mentioning a guild role the bot holds (the @everyone role never
+counts). Threading is
 monitor-enforced from the trigger: only a "reply" trigger (the
 triggering message replies to the bot) threads the answer under it;
 mention/name/follow-up/DM answers post as plain standalone messages
 (空中リプライ), whatever the worker's `standalone` says.
+
+Reaction roles: opt-in panels in reaction_roles.json (managed by
+bin/reaction-roles.py; see fluxer_reaction_roles.py). The monitor
+posts each panel message, seeds its reactions, grants/revokes the
+bound role on MESSAGE_REACTION_ADD/REMOVE (and the REMOVE_ALL /
+REMOVE_EMOJI variants), and reconciles every few minutes by
+re-listing reaction users over REST. Changes follow the reaction
+diff against the recorded `seen` set only — never a full sync
+against members' current roles — so hand-granted/removed roles are
+left alone, and attach/detach missed while offline is recovered by
+the reconcile.
+
+Web-manga updates: owner-configured manga.json (config dir, mode
+600) fixes one guild (whose members may register titles by
+mentioning the bot; the owner may also use DM), one notification
+channel, and caps. The worker judges a title on public pages and
+registers the newest FREE episode via a monitor-validated `manga`
+outbox action; due checks go to manga_due.json for
+hooks/manga-due.sh + a dedicated checker session reporting via
+bin/manga-report.py; the monitor sends structured notifications to
+the configured channel only. See fluxer_manga.py.
+
+Announcements: owner-configured targets in
+~/.config/muse-fluxer/announcements.json fix the guild/channel, exact
+prefix, and daily cap. bin/announce.py may only enqueue one https URL
+for a named target/date into announcement_outbox.json; the monitor
+re-validates target, channel guild, quiet setting, duplicates, and
+secret/never_share before sending the fixed prefix + URL. This is the
+scheduled-post surface; it grants no arbitrary channel/text posting.
 
 File protocol (all in the package dir, guarded by flock on reply.lock):
   reply_queue.json   monitor -> worker   open items awaiting an answer
@@ -172,6 +204,21 @@ LOG_PATH = os.path.join(PKG_DIR, "monitor.log")
 # When the gateway was last known alive + per-channel newest message
 # id seen; read after a fresh READY to backfill what was missed.
 GATEWAY_STATE_PATH = os.path.join(PKG_DIR, "gateway_state.json")
+# Reaction-role panels + last-seen reaction sets (mode 600).
+REACTION_ROLES_PATH = os.path.join(PKG_DIR, "reaction_roles.json")
+REACTION_ROLE_RECONCILE_SECS = 300  # REST diff pass per panel
+# Owner-configured announcement targets (config dir, mode 600) and
+# the URL-only queue a scheduled job enqueues into (package dir).
+ANNOUNCEMENTS_CONFIG_PATH = os.path.join(CONFIG_DIR, "announcements.json")
+ANNOUNCEMENT_OUTBOX_PATH = os.path.join(
+    PKG_DIR, "announcement_outbox.json")
+ANNOUNCEMENT_TICK_SECS = 5
+# Web-manga updates: owner config (config dir, mode 600), registry
+# and due-check list (package dir, mode 600).
+MANGA_CONFIG_PATH = os.path.join(CONFIG_DIR, "manga.json")
+MANGA_STORE_PATH = os.path.join(PKG_DIR, "manga_watches.json")
+MANGA_DUE_PATH = os.path.join(PKG_DIR, "manga_due.json")
+MANGA_TICK_SECS = 5
 MEDIA_DIR = os.path.join(PKG_DIR, "media")
 GENERATED_DIR = os.path.join(PKG_DIR, "generated")
 
@@ -372,6 +419,9 @@ def _load_sibling(name):
 fplugins = _load_sibling("fluxer_plugins")
 ftelemetry = _load_sibling("fluxer_telemetry")
 fupdate = _load_sibling("fluxer_update")
+frroles = _load_sibling("fluxer_reaction_roles")
+fann = _load_sibling("fluxer_announcements")
+fmanga = _load_sibling("fluxer_manga")
 VERSION = fupdate.CURRENT_VERSION
 
 
@@ -624,6 +674,33 @@ class FluxerAPI:
                 urllib.parse.quote(emoji, safe="")),
             None, timeout=15)
 
+    # Reaction-role endpoints, verified against docs.fluxer.com
+    # (2026-12-12): list reaction users GET .../reactions/{emoji}
+    # ?limit=&after= (plain array of partial users, bot token;
+    # http-api/messages/), add/remove guild member role
+    # PUT|DELETE /v1/guilds/{id}/members/{user}/roles/{role} (204,
+    # bot token, MANAGE_ROLES + a higher role than the target role;
+    # http-api/guild-members/). Both role calls are idempotent:
+    # granting a held role / revoking an unheld one still 204s.
+    def list_reaction_users(self, channel_id, message_id, emoji,
+                            after=None, limit=100):
+        path = "/channels/%s/messages/%s/reactions/%s?limit=%d" % (
+            channel_id, message_id,
+            urllib.parse.quote(emoji, safe=""), limit)
+        if after:
+            path += "&after=%s" % urllib.parse.quote(str(after))
+        return self.request("GET", path, None, timeout=15)
+
+    def add_member_role(self, guild_id, user_id, role_id):
+        return self.request(
+            "PUT", "/guilds/%s/members/%s/roles/%s" % (
+                guild_id, user_id, role_id), None, timeout=15)
+
+    def remove_member_role(self, guild_id, user_id, role_id):
+        return self.request(
+            "DELETE", "/guilds/%s/members/%s/roles/%s" % (
+                guild_id, user_id, role_id), None, timeout=15)
+
     def create_dm(self, recipient_id):
         """POST /v1/users/@me/channels {recipient_id} (bot token OK;
         verified docs.fluxer.com/http-api/users/private-channels/
@@ -663,6 +740,15 @@ class FluxerAPI:
     def get_guild(self, guild_id):
         return self.request(
             "GET", "/guilds/%s" % guild_id, None, timeout=15)
+
+    def get_current_guild_member(self, guild_id):
+        """GET /v1/guilds/{id}/members/@me: the bot's own guild
+        member object (its `roles` drive role-mention wake).
+        Bot token OK (docs.fluxer.com/http-api/guild-members/,
+        verified 2026-12-12)."""
+        return self.request(
+            "GET", "/guilds/%s/members/@me" % guild_id, None,
+            timeout=10)
 
     def list_private_channels(self):
         """GET /v1/users/@me/channels: open DMs and group DMs."""
@@ -1063,29 +1149,55 @@ def bot_name_called(content, names=None):
     return False
 
 
+
+
+_ROLE_MENTION_RE = re.compile(r"<@&([0-9]{1,32})>")
+
+
+def mentioned_role_ids(msg):
+    """Role ids a message mentions: the `mention_roles` array
+    (docs.fluxer.com/http-api/messages/), plus any `<@&id>` in the
+    content as a fallback for payloads that omit the array."""
+    ids = set()
+    if not isinstance(msg, dict):
+        return ids
+    for role_id in msg.get("mention_roles") or []:
+        if isinstance(role_id, (str, int)):
+            ids.add(str(role_id))
+    content = msg.get("content")
+    if isinstance(content, str):
+        ids.update(_ROLE_MENTION_RE.findall(content))
+    return ids
+
+
 def classify_message(msg, bot_id, owner_id, follow_up=False,
-                     settings=None):
+                     settings=None, bot_role_ids=None):
     """Decide whether a MESSAGE_CREATE payload deserves a queue item.
 
     Returns a queue item dict, or None to ignore. Pure function (no IO)
     so the filtering rules are unit-testable. `settings` is the
     effective settings dict for this place (fluxer_settings.effective);
-    None means built-in defaults.
+    None means built-in defaults. `bot_role_ids` is the set of role
+    ids the bot holds in this message's guild (None = unknown, so
+    role mentions cannot wake).
 
     Policy:
       - only plain messages (type 0) and replies (type 19)
       - never the bot itself
       - other bots: ignored, unless who.bots is when-addressed and a
-        guild/group message mentions or replies to the bot (never in
-        DMs, never via a follow-up window, never by name alone)
+        guild/group message mentions (the bot or a role it holds)
+        or replies to the bot (never in DMs, never via a follow-up
+        window, never by name alone)
       - DM (channel_type 1): the owner always; anyone else only when
         who.dm is anyone (the item is then NOT an owner DM and does
         not wake alone)
       - guild/group: quiet suppresses everything there, owner
         included (quiet means quiet; the owner unquiets via DM);
         who.server owner-only suppresses everyone but the owner;
-        otherwise queue on mention / reply-to-bot / name call
-        (wake.name, default on) / follow_up
+        otherwise queue on mention / role mention (a guild role the
+        bot holds; the @everyone role, whose id is the guild id,
+        never counts, and neither do @everyone/@here) /
+        reply-to-bot / name call (wake.name, default on) / follow_up
 
     The item's `trigger` records how it woke, strongest first:
     "reply" (replies to the bot) > "mention" > "name" > "follow_up";
@@ -1106,6 +1218,11 @@ def classify_message(msg, bot_id, owner_id, follow_up=False,
     mentioned = any(str(m.get("id")) == str(bot_id)
                     for m in (msg.get("mentions") or [])
                     if isinstance(m, dict))
+    if not mentioned and channel_type == 0 and bot_role_ids:
+        guild_id = str(msg.get("guild_id") or "")
+        mentioned = bool(
+            (mentioned_role_ids(msg) - {guild_id})
+            & {str(r) for r in bot_role_ids})
     ref = msg.get("referenced_message") or {}
     ref_author = (ref.get("author") or {}).get("id")
     replies_to_bot = str(ref_author) == str(bot_id)
@@ -1208,6 +1325,7 @@ def _item_from_message(msg, kind, follow_up_only=False, trigger=None):
         "generated_dir": None, "report_dir": None,
         "attachments_dir": None,
         "settings": None,
+        "manga": None,
         "settings_command": None,
         "settings_summary": None,
         # Stamped at queue time (Phase 5).
@@ -1902,6 +2020,7 @@ def validate_outbox_plan(entry, queue, nonces, token,
             attachments_invalid = 1
     schedule = entry.get("schedule")
     settings_action = entry.get("settings")
+    manga_action = entry.get("manga")
     proactive_action = entry.get("proactive")
     if proactive_action is not None and proactive_action not in (
             "opt-out", "opt-in"):
@@ -1914,6 +2033,8 @@ def validate_outbox_plan(entry, queue, nonces, token,
             return None, "schedule with silent for item %s" % item_id
         if settings_action is not None:
             return None, "settings with silent for item %s" % item_id
+        if manga_action is not None:
+            return None, "manga with silent for item %s" % item_id
         if proactive_action is not None:
             return None, "proactive with silent for item %s" % item_id
         if update_action is not None:
@@ -1924,6 +2045,7 @@ def validate_outbox_plan(entry, queue, nonces, token,
                       "reply_to": reply_to,
                       "standalone": item_standalone(item, entry),
                       "schedule": None, "settings": None,
+                      "manga": None,
                       "proactive": None, "update": None,
                       "attachments": [],
                       "attachments_invalid": 0, "attachment_files": [],
@@ -1937,6 +2059,10 @@ def validate_outbox_plan(entry, queue, nonces, token,
     if settings_action is not None \
             and item.get("kind") in no_action_kinds:
         return None, "settings on a %s item %s" % (
+            item.get("kind"), item_id)
+    if manga_action is not None \
+            and item.get("kind") in no_action_kinds:
+        return None, "manga on a %s item %s" % (
             item.get("kind"), item_id)
     if proactive_action is not None \
             and item.get("kind") in no_action_kinds:
@@ -1960,6 +2086,7 @@ def validate_outbox_plan(entry, queue, nonces, token,
         reactions = []
     if not parts and not reactions and schedule is None \
             and settings_action is None \
+            and manga_action is None \
             and proactive_action is None \
             and update_action is None \
             and not attachments and not attachments_invalid:
@@ -1979,6 +2106,7 @@ def validate_outbox_plan(entry, queue, nonces, token,
                   "standalone": item_standalone(item, entry),
                   "schedule": schedule,
                   "settings": settings_action,
+                  "manga": manga_action,
                   "proactive": proactive_action,
                   "update": update_action,
                   "attachments": attachments,
@@ -3153,7 +3281,9 @@ class Monitor:
         # guild directory (roles/permissions) for admin checks.
         self._settings_cache = None
         self._settings_cache_key = None
-        self.guilds = {}  # guild_id -> {owner_id, roles:{id:perms}}
+        self.guilds = {}  # guild_id -> {owner_id, roles:{id:perms},
+        #   bot_role_ids:{id} (absent = unknown), bot_roles_checked_at}
+        self._bot_roles_lock = threading.Lock()
         # Presence (Phase 5): the live gateway socket/loop, and the
         # status text last published on it (None = nothing sent).
         self._gateway_ws = None
@@ -3197,7 +3327,25 @@ class Monitor:
             log_fn=log, version=VERSION)
         self._ops_last = 0.0
         self._update_thread = None
-
+        # Reaction roles: one lock serializes gateway events and the
+        # reconcile pass (both do REST + store IO off the gateway
+        # loop); _rr_last throttles the reconcile.
+        self._rr_lock = threading.Lock()
+        self._rr_last = 0.0
+        self._rr_thread = None
+        # Panel message ids from the last store load (None = never
+        # loaded): lets unrelated reactions skip the file read. A
+        # CLI-added panel joins within one reconcile interval.
+        self._rr_message_ids = None
+        # Announcements: one lock serializes queue processing; the
+        # tick runs REST work on a daemon thread.
+        self._ann_lock = threading.Lock()
+        self._ann_last = 0.0
+        self._ann_thread = None
+        # Web-manga updates: same shape as announcements.
+        self._manga_lock = threading.Lock()
+        self._manga_last = 0.0
+        self._manga_thread = None
 
     # -- settings -----------------------------------------------------
     def settings_store(self):
@@ -3235,10 +3383,13 @@ class Monitor:
 
     def note_guild(self, data):
         """Record a guild ready object (READY guilds / GUILD_CREATE /
-        GUILD_SYNC): owner + role permission masks. Fluxer sends
-        roles for every guild and members only partially, but a
-        message carries its author's member.roles, so roles + owner
-        are all an admin check needs."""
+        GUILD_SYNC): owner + role permission masks, and the bot's
+        own role ids when its member object is among the (partial)
+        members. Fluxer sends roles for every guild and members
+        only partially, but a message carries its author's
+        member.roles, so roles + owner are all an admin check
+        needs; the bot's roles drive role-mention wake and fall
+        back to a REST fetch when the member list omits the bot."""
         if not isinstance(data, dict) or not data.get("id"):
             return
         if data.get("unavailable"):
@@ -3260,7 +3411,91 @@ class Monitor:
             entry["owner_id"] = str(owner)
         if roles:
             entry["roles"] = roles
+        for member in data.get("members") or []:
+            if not isinstance(member, dict):
+                continue
+            user = member.get("user") or {}
+            if str(user.get("id") or "") == self.bot_id \
+                    and isinstance(member.get("roles"), list):
+                entry["bot_role_ids"] = {
+                    str(r) for r in member["roles"]
+                    if isinstance(r, (str, int))}
+                break
         self.guilds[guild_id] = entry
+
+    def note_guild_member(self, data, removed=False):
+        """GUILD_MEMBER_ADD/UPDATE (guild member object + guild_id)
+        / GUILD_MEMBER_REMOVE ({guild_id, user:{id}}): keep the
+        bot's own role ids current when the member is the bot."""
+        if not isinstance(data, dict):
+            return
+        guild_id = str(data.get("guild_id") or "")
+        user = data.get("user") or {}
+        if not guild_id or str(user.get("id") or "") != self.bot_id:
+            return
+        entry = self.guilds.setdefault(guild_id, {})
+        if removed:
+            entry["bot_role_ids"] = set()
+        elif isinstance(data.get("roles"), list):
+            entry["bot_role_ids"] = {
+                str(r) for r in data["roles"]
+                if isinstance(r, (str, int))}
+
+    def bot_role_ids(self, guild_id):
+        """The bot's role ids in a guild, or None when unknown."""
+        if not guild_id:
+            return None
+        entry = self.guilds.get(str(guild_id)) or {}
+        roles = entry.get("bot_role_ids")
+        return set(roles) if isinstance(roles, (set, list)) else None
+
+    def _refresh_bot_roles(self, guild_id, now=None):
+        """Fetch the bot's guild member over REST when its roles
+        are unknown (the gateway member list is partial). A failed
+        fetch is retried at most every 5 minutes; a known set is
+        kept current by GUILD_MEMBER_UPDATE instead."""
+        guild_id = str(guild_id or "")
+        if not guild_id or self.bot_role_ids(guild_id) is not None:
+            return
+        now = time.time() if now is None else now
+        with self._bot_roles_lock:
+            entry = self.guilds.setdefault(guild_id, {})
+            if entry.get("bot_role_ids") is not None:
+                return
+            if now - (entry.get("bot_roles_checked_at") or 0) < 300:
+                return
+            entry["bot_roles_checked_at"] = now
+            try:
+                status, payload = self.api.get_current_guild_member(
+                    guild_id)
+            except Exception:
+                status, payload = None, None
+            if status == 200 and isinstance(payload, dict) \
+                    and isinstance(payload.get("roles"), list):
+                entry["bot_role_ids"] = {
+                    str(r) for r in payload["roles"]
+                    if isinstance(r, (str, int))}
+                log("guild %s: bot holds %d role(s); role mentions "
+                    "wake" % (guild_id, len(entry["bot_role_ids"])))
+            else:
+                log("guild %s: bot member fetch failed (%s); role "
+                    "mentions may not wake there" % (guild_id, status))
+
+    def _start_bot_role_refresh(self, guild_ids):
+        """After READY / GUILD_CREATE: fill in unknown bot role
+        sets on a thread, so a role mention wakes from the start
+        instead of paying a REST fetch in handle_message."""
+        unknown = [str(g) for g in guild_ids
+                   if g and self.bot_role_ids(g) is None]
+        if not unknown:
+            return
+
+        def run():
+            for guild_id in unknown:
+                self._refresh_bot_roles(guild_id)
+
+        threading.Thread(target=run, name="bot-roles",
+                         daemon=True).start()
 
     def note_guild_role(self, data, deleted=False):
         if not isinstance(data, dict):
@@ -3275,6 +3510,9 @@ class Monitor:
         roles = entry.setdefault("roles", {})
         if deleted:
             roles.pop(role_id, None)
+            bot_roles = entry.get("bot_role_ids")
+            if isinstance(bot_roles, set):
+                bot_roles.discard(role_id)
         else:
             try:
                 roles[role_id] = int(role.get("permissions") or 0)
@@ -3310,6 +3548,762 @@ class Monitor:
                 item.get("author_role_ids")):
             return "admin"
         return "other"
+
+    # -- reaction roles -----------------------------------------------
+    # Panels live in reaction_roles.json (fluxer_reaction_roles.py).
+    # Every entry point loads the store fresh (bin/reaction-roles.py
+    # may have edited it) and saves back only `message_id` + `seen`,
+    # merged onto a fresh read so a CLI edit made mid-pass survives.
+    def _rr_load(self):
+        store = frroles.clean_store(read_json(REACTION_ROLES_PATH, {}))
+        self._rr_message_ids = {
+            p["message_id"] for p in store["panels"]
+            if p["message_id"] is not None}
+        return store
+
+    def _rr_save(self, working):
+        def signature(panel):
+            # Panels have no id; guild+channel+bindings identify one
+            # (the CLI refuses a second identical panel in a channel).
+            # A mid-pass binding edit changes the signature, so its
+            # `seen` simply is not copied and the next reconcile
+            # re-diffs — grants/revokes are idempotent.
+            return (panel["guild_id"], panel["channel_id"],
+                    tuple(sorted(
+                        (frroles.emoji_key(b["emoji"]), b["role_id"])
+                        for b in panel["bindings"])))
+
+        with FileLock():
+            fresh = self._rr_load()
+            by_key = {signature(p): p for p in working["panels"]}
+            for panel in fresh["panels"]:
+                match = by_key.get(signature(panel))
+                if match is None:
+                    continue
+                if panel["message_id"] is None:
+                    panel["message_id"] = match["message_id"]
+                seen_by_emoji = {
+                    frroles.emoji_key(b["emoji"]): b["seen"]
+                    for b in match["bindings"]}
+                for binding in panel["bindings"]:
+                    key = frroles.emoji_key(binding["emoji"])
+                    if key in seen_by_emoji:
+                        binding["seen"] = seen_by_emoji[key]
+            write_json_atomic(REACTION_ROLES_PATH, fresh, 0o600)
+            self._rr_message_ids = {
+                p["message_id"] for p in fresh["panels"]
+                if p["message_id"] is not None}
+
+    def _rr_apply(self, panel, binding, user_id, grant):
+        """Grant/revoke one role; True (and `seen` advanced) only on
+        a 2xx, so a failure stays in the diff for the reconcile."""
+        call = self.api.add_member_role if grant \
+            else self.api.remove_member_role
+        try:
+            status, _payload = call(panel["guild_id"], user_id,
+                                    binding["role_id"])
+        except Exception as e:
+            log("reaction role %s failed for user %s role %s (%s)"
+                % ("grant" if grant else "revoke", user_id,
+                   binding["role_id"], type(e).__name__))
+            return False
+        if status not in (200, 204):
+            log("reaction role %s for user %s role %s got HTTP %s"
+                % ("grant" if grant else "revoke", user_id,
+                   binding["role_id"], status))
+            return False
+        seen = set(binding["seen"])
+        if grant:
+            seen.add(str(user_id))
+        else:
+            seen.discard(str(user_id))
+        binding["seen"] = sorted(seen)
+        log("reaction role %s: user %s role %s (panel %s)"
+            % ("granted" if grant else "revoked", user_id,
+               binding["role_id"], panel["message_id"]))
+        return True
+
+    def handle_reaction_event(self, event, data):
+        """One MESSAGE_REACTION_* dispatch. Runs on its own thread
+        (REST calls must not stall the gateway loop). Only the
+        reaction diff acts: an ADD for an already-seen user and a
+        REMOVE for a never-seen user do nothing, which is what
+        keeps hand-granted/removed roles untouched."""
+        if not isinstance(data, dict):
+            return
+        if self._rr_message_ids is not None and str(
+                data.get("message_id") or "") \
+                not in self._rr_message_ids:
+            return
+        with self._rr_lock:
+            store = self._rr_load()
+            if not store["panels"]:
+                return
+            panel = frroles.find_panel(
+                store, data.get("guild_id"), data.get("channel_id"),
+                data.get("message_id"))
+            if panel is None:
+                return
+            changed = False
+            if event in ("MESSAGE_REACTION_ADD",
+                         "MESSAGE_REACTION_REMOVE"):
+                grant = event == "MESSAGE_REACTION_ADD"
+                user_id = str(data.get("user_id") or "")
+                member = data.get("member") or {}
+                user = member.get("user") or {}
+                if not user_id or user_id == self.bot_id \
+                        or user.get("bot"):
+                    return
+                binding = frroles.find_binding(
+                    panel, frroles.emoji_key(data.get("emoji")))
+                if binding is None:
+                    return
+                if grant == (user_id in binding["seen"]):
+                    return  # no diff: already applied / never seen
+                changed = self._rr_apply(panel, binding, user_id,
+                                         grant)
+            elif event in ("MESSAGE_REACTION_REMOVE_ALL",
+                           "MESSAGE_REACTION_REMOVE_EMOJI"):
+                if event == "MESSAGE_REACTION_REMOVE_EMOJI":
+                    binding = frroles.find_binding(
+                        panel, frroles.emoji_key(data.get("emoji")))
+                    bindings = [binding] if binding else []
+                else:
+                    bindings = panel["bindings"]
+                for binding in bindings:
+                    for user_id in list(binding["seen"]):
+                        changed |= self._rr_apply(
+                            panel, binding, user_id, grant=False)
+            if changed:
+                self._rr_save(store)
+
+    def _rr_reaction_users(self, panel, binding):
+        """Current non-bot reactor ids for one binding, or None on
+        any failure (a partial list must never drive revokes)."""
+        users, after = set(), None
+        while True:
+            try:
+                status, payload = self.api.list_reaction_users(
+                    panel["channel_id"], panel["message_id"],
+                    binding["emoji"], after=after)
+            except Exception:
+                return None
+            if status != 200 or not isinstance(payload, list):
+                log("reaction role reconcile: listing %s on panel "
+                    "%s got HTTP %s" % (binding["emoji"],
+                                        panel["message_id"], status))
+                return None
+            for user in payload:
+                if isinstance(user, dict) and user.get("id") \
+                        and not user.get("bot") \
+                        and str(user["id"]) != self.bot_id:
+                    users.add(str(user["id"]))
+            if len(payload) < 100:
+                return users
+            after = payload[-1].get("id") \
+                if isinstance(payload[-1], dict) else None
+            if not after:
+                return None
+
+    def reaction_roles_reconcile(self):
+        """Post unposted panels, re-seed the bot's own reactions,
+        and apply the reaction diff per binding. This is the
+        recovery path for attach/detach missed while offline."""
+        with self._rr_lock:
+            store = self._rr_load()
+            changed = False
+            for panel in store["panels"]:
+                if panel["message_id"] is None:
+                    try:
+                        status, payload = self.api.send_message(
+                            panel["channel_id"],
+                            frroles.panel_text(panel), None,
+                            secrets.token_hex(8))
+                    except Exception as e:
+                        log("reaction role panel post failed (%s)"
+                            % type(e).__name__)
+                        continue
+                    if status not in (200, 201) \
+                            or not isinstance(payload, dict) \
+                            or not payload.get("id"):
+                        log("reaction role panel post in channel %s "
+                            "got HTTP %s" % (panel["channel_id"],
+                                             status))
+                        continue
+                    panel["message_id"] = str(payload["id"])
+                    changed = True
+                    # Persist before seeding reactions: a crash
+                    # here must not repost a duplicate panel.
+                    self._rr_save(store)
+                    log("reaction role panel posted: channel %s "
+                        "message %s" % (panel["channel_id"],
+                                        panel["message_id"]))
+                for binding in panel["bindings"]:
+                    # Idempotent; restores a removed seed reaction
+                    # so members can always click to opt in.
+                    try:
+                        self.api.add_reaction(
+                            panel["channel_id"], panel["message_id"],
+                            binding["emoji"])
+                    except Exception:
+                        pass
+                    current = self._rr_reaction_users(panel, binding)
+                    if current is None:
+                        continue
+                    adds, removes = frroles.diff(binding["seen"],
+                                                 current)
+                    for user_id in sorted(adds):
+                        changed |= self._rr_apply(
+                            panel, binding, user_id, grant=True)
+                    for user_id in sorted(removes):
+                        changed |= self._rr_apply(
+                            panel, binding, user_id, grant=False)
+            if changed:
+                self._rr_save(store)
+
+    def reaction_roles_tick(self, now=None):
+        """Throttled reconcile on a daemon thread (network work must
+        not stall the schedule loop). No panels -> no thread."""
+        now = time.time() if now is None else now
+        if now - self._rr_last < REACTION_ROLE_RECONCILE_SECS:
+            return
+        self._rr_last = now
+        if not self._rr_load()["panels"]:
+            return
+        if self._rr_thread is not None and self._rr_thread.is_alive():
+            return
+
+        def run():
+            try:
+                self.reaction_roles_reconcile()
+            except Exception as e:
+                log("reaction role reconcile failed (%s)"
+                    % type(e).__name__)
+
+        self._rr_thread = threading.Thread(
+            target=run, name="reaction-roles", daemon=True)
+        self._rr_thread.start()
+
+    # -- announcements ------------------------------------------------
+    def _ann_load_config(self):
+        return fann.clean_config(
+            read_json(ANNOUNCEMENTS_CONFIG_PATH, {}))
+
+    def _ann_load_store(self):
+        return fann.clean_store(
+            read_json(ANNOUNCEMENT_OUTBOX_PATH, {}))
+
+    def _ann_save_entry(self, entry):
+        """Merge one processed entry onto a fresh store read, so an
+        enqueue made while REST work was in flight survives."""
+        with FileLock():
+            store = self._ann_load_store()
+            for index, current in enumerate(store["entries"]):
+                if current["id"] == entry["id"]:
+                    store["entries"][index] = entry
+                    break
+            else:
+                store["entries"].append(entry)
+            write_json_atomic(
+                ANNOUNCEMENT_OUTBOX_PATH,
+                fann.clean_store(store), 0o600)
+
+    def _ann_refuse(self, entry, reason):
+        entry["status"] = "refused"
+        entry["error"] = reason
+        entry["next_attempt_at"] = None
+        self._ann_save_entry(entry)
+        log("announcement %s refused: %s" % (entry["id"], reason))
+        return "refused"
+
+    def _ann_retry_or_fail(self, entry, now, reason):
+        entry["error"] = reason
+        if entry["attempts"] >= fann.MAX_ATTEMPTS:
+            entry["status"] = "failed"
+            entry["next_attempt_at"] = None
+            self._ann_save_entry(entry)
+            log("announcement %s failed after %d attempts: %s"
+                % (entry["id"], entry["attempts"], reason))
+            return "failed"
+        delay = min(60 * (2 ** max(0, entry["attempts"] - 1)), 1800)
+        entry["status"] = "pending"
+        entry["next_attempt_at"] = now + delay
+        self._ann_save_entry(entry)
+        log("announcement %s deferred: %s" % (entry["id"], reason))
+        return "pending"
+
+    def process_announcements_once(self, now=None):
+        """Send every due announcement. Returns how many were sent.
+
+        The queue entry carries only target/date/URL.  Destination and
+        text come from the owner-configured target, never the entry.
+        """
+        now = time.time() if now is None else now
+        sent = 0
+        with self._ann_lock:
+            config = self._ann_load_config()
+            store = self._ann_load_store()
+            for entry in list(store["entries"]):
+                if entry["status"] != "pending":
+                    continue
+                if entry["not_before"] > now:
+                    continue
+                if entry["next_attempt_at"] \
+                        and entry["next_attempt_at"] > now:
+                    continue
+                target = fann.find_target(config, entry["target_id"])
+                if target is None or not target["enabled"]:
+                    self._ann_refuse(
+                        entry, "target missing or disabled")
+                    continue
+                reason = fann.duplicate_reason(
+                    store, target, entry["date"], entry["url"],
+                    exclude_id=entry["id"])
+                if reason:
+                    self._ann_refuse(entry, reason)
+                    continue
+                eff = self.effective_settings(
+                    guild_id=target["guild_id"],
+                    channel_id=target["channel_id"])
+                if eff.get("quiet"):
+                    self._ann_refuse(entry, "channel is quiet")
+                    continue
+                text = fann.announcement_text(target, entry)
+                if _secret_hit([text], self.token, None) \
+                        or never_share_hit(
+                            [text],
+                            eff.get("privacy.never_share") or []):
+                    self._ann_refuse(
+                        entry, "text contains a secret or "
+                        "never-share phrase")
+                    continue
+                entry["attempts"] += 1
+                entry["last_attempt_at"] = now
+                entry["error"] = None
+                # Persist the attempt before network work; a crash
+                # then retries with the same deterministic nonce.
+                self._ann_save_entry(entry)
+                try:
+                    status, payload = self.api.get_channel(
+                        target["channel_id"])
+                except Exception as e:
+                    self._ann_retry_or_fail(
+                        entry, now, "channel check failed (%s)"
+                        % type(e).__name__)
+                    continue
+                if status != 200 or not isinstance(payload, dict):
+                    if status == 429 or (status or 0) >= 500 \
+                            or status is None:
+                        self._ann_retry_or_fail(
+                            entry, now,
+                            "channel check got HTTP %s" % status)
+                    else:
+                        entry["status"] = "failed"
+                        entry["error"] = \
+                            "channel check got HTTP %s" % status
+                        entry["next_attempt_at"] = None
+                        self._ann_save_entry(entry)
+                        log("announcement %s failed: %s"
+                            % (entry["id"], entry["error"]))
+                    continue
+                if str(payload.get("guild_id") or "") \
+                        != target["guild_id"]:
+                    self._ann_refuse(
+                        entry, "channel does not belong to the "
+                        "configured guild")
+                    continue
+                nonce = "ann-" + hashlib.sha256(
+                    entry["id"].encode("utf-8")).hexdigest()[:24]
+                try:
+                    status, payload = self.api.send_message(
+                        target["channel_id"], text, None, nonce)
+                except Exception as e:
+                    self._ann_retry_or_fail(
+                        entry, now, "send failed (%s)"
+                        % type(e).__name__)
+                    continue
+                if status in (200, 201):
+                    entry["status"] = "sent"
+                    entry["sent_at"] = now
+                    entry["next_attempt_at"] = None
+                    entry["error"] = None
+                    if isinstance(payload, dict) \
+                            and payload.get("id"):
+                        entry["message_id"] = str(payload["id"])
+                    self._ann_save_entry(entry)
+                    sent += 1
+                    log("announcement %s sent: target %s date %s "
+                        "channel %s message %s" % (
+                            entry["id"], entry["target_id"],
+                            entry["date"], target["channel_id"],
+                            entry["message_id"] or "-"))
+                elif status == 429 or (status or 0) >= 500 \
+                        or status is None:
+                    self._ann_retry_or_fail(
+                        entry, now, "send got HTTP %s" % status)
+                else:
+                    entry["status"] = "failed"
+                    entry["error"] = "send got HTTP %s" % status
+                    entry["next_attempt_at"] = None
+                    self._ann_save_entry(entry)
+                    log("announcement %s failed: %s"
+                        % (entry["id"], entry["error"]))
+        return sent
+
+    def announcements_tick(self, now=None):
+        """Throttled announcement pass on a daemon thread."""
+        now = time.time() if now is None else now
+        if now - self._ann_last < ANNOUNCEMENT_TICK_SECS:
+            return
+        self._ann_last = now
+        if not any(e["status"] == "pending"
+                   for e in self._ann_load_store()["entries"]):
+            return
+        if self._ann_thread is not None \
+                and self._ann_thread.is_alive():
+            return
+
+        def run():
+            try:
+                self.process_announcements_once()
+            except Exception as e:
+                log("announcement pass failed (%s)"
+                    % type(e).__name__)
+
+        self._ann_thread = threading.Thread(
+            target=run, name="announcements", daemon=True)
+        self._ann_thread.start()
+
+    # -- web-manga updates -------------------------------------------
+    def _manga_config(self):
+        """Enabled manga config or None (absent/invalid/disabled)."""
+        return fmanga.active_config(
+            read_json(MANGA_CONFIG_PATH, {}))
+
+    def _manga_load_store(self):
+        return fmanga.clean_store(read_json(MANGA_STORE_PATH, {}))
+
+    def _manga_save_store(self, store):
+        """Caller holds FileLock."""
+        write_json_atomic(MANGA_STORE_PATH,
+                          fmanga.clean_store(store), 0o600)
+
+    def _manga_write_due(self, store, now):
+        """manga_due.json for hooks/manga-due.sh; rewritten only
+        when it changes. Caller holds FileLock."""
+        entries = fmanga.due_entries(store, now)
+        if read_json(MANGA_DUE_PATH, None) != entries:
+            write_json_atomic(MANGA_DUE_PATH, entries, 0o600)
+
+    def apply_manga(self, item, raw, nonce, now=None):
+        """Apply one outbox entry's `manga` action, exactly once
+        per queue item (outcome remembered in the registry's
+        `done`). Returns (ok, line): on refusal the line replaces
+        the worker's text and nothing is registered; on success it
+        is appended as confirmation.
+
+        Authorization is re-verified from the queue item, never
+        the action: add/list/remove only from a mention item in
+        the configured guild (any member) or the owner's DM.
+        Remove additionally needs adder/admin/owner. The action
+        may not name an author, guild or channel."""
+        now = time.time() if now is None else now
+        item_id = str(item["message_id"])
+        author_id = str(item["author_id"])
+        with FileLock():
+            store = self._manga_load_store()
+            done = store["done"].get(item_id)
+            if isinstance(done, dict):
+                return bool(done.get("ok")), done.get("line") or ""
+            ok, line = self._apply_manga_locked(
+                store, item, raw, author_id, nonce, now)
+            store["done"][item_id] = {"ok": ok, "line": line,
+                                      "at": now}
+            store["done"] = {
+                k: v for k, v in store["done"].items()
+                if isinstance(v, dict)
+                and (v.get("at") or 0) > now - 48 * 3600}
+            self._manga_save_store(store)
+            self._manga_write_due(store, now)
+        log("manga %s for item %s by %s: %s" % (
+            "applied" if ok else "refused", item_id, author_id,
+            line.replace("\n", "; ")[:300]))
+        return ok, line
+
+    def _apply_manga_locked(self, store, item, raw, author_id,
+                            nonce, now):
+        config = self._manga_config()
+        if config is None:
+            return False, ("漫画の更新チェックは今は"
+                           "有効になっていません。")
+        is_owner = author_id == self.owner_id
+        is_owner_dm = bool(
+            item.get("kind") == "dm"
+            and item.get("channel_type") == 1
+            and is_owner and item.get("owner_dm") is True)
+        in_guild = bool(
+            item.get("kind") == "mention"
+            and str(item.get("guild_id") or "")
+            == config["guild_id"]
+            and not item.get("author_bot"))
+        if not (is_owner_dm or in_guild):
+            return False, ("漫画の登録は、対象サーバーでの"
+                           "メンションか、私へのDMから"
+                           "お願いします。")
+        if not isinstance(raw, dict):
+            return False, "漫画の登録内容が正しくありませんでした。"
+        forbidden = {"author", "author_id", "added_by",
+                     "added_by_id", "guild_id", "channel_id",
+                     "user", "user_id", "for", "for_id"}
+        if forbidden & set(raw):
+            return False, "漫画の登録内容が正しくありませんでした。"
+        # Secret scan over every string in the action, joined too.
+        strings = []
+
+        def collect(v):
+            if isinstance(v, str):
+                strings.append(v)
+            elif isinstance(v, list):
+                for x in v:
+                    collect(x)
+            elif isinstance(v, dict):
+                for x in v.values():
+                    collect(x)
+        collect(raw)
+        if _secret_hit(strings, self.token, nonce):
+            return False, ("秘密のような文字列が含まれていたので、"
+                           "登録しませんでした。")
+        action = raw.get("action")
+        if action == "list":
+            if set(raw) - {"action"}:
+                return False, ("漫画の登録内容が"
+                               "正しくありませんでした。")
+            return True, "登録中の漫画は%d件です。" % len(
+                fmanga.active_items(store))
+        if action == "remove":
+            if set(raw) - {"action", "id"}:
+                return False, ("漫画の登録内容が"
+                               "正しくありませんでした。")
+            is_admin = bool(in_guild and self.is_guild_admin(
+                item["guild_id"], author_id,
+                item.get("author_role_ids")))
+            rec, reason = fmanga.apply_remove(
+                store, raw.get("id"), author_id, is_owner,
+                is_admin, now)
+            if rec is None:
+                return False, reason + "。"
+            return True, "『%s』の更新チェックを解除しました。" \
+                % rec["title"]
+        if action != "add":
+            return False, "漫画の登録内容が正しくありませんでした。"
+        fields, reason = fmanga.validate_add(raw, now)
+        if fields is None:
+            return False, reason + "。"
+        rec, reason = fmanga.apply_add(
+            store, config, fields, author_id,
+            item.get("author"), now)
+        if rec is None:
+            return False, reason + "。"
+        return True, ("『%s』を登録しました（%s）。"
+                      "無料最新話は%s、次回チェックは%sです。"
+                      % (rec["title"], rec["id"],
+                         rec["free_episode"],
+                         fmanga.iso_jst(rec["next_check_at"])))
+
+    def _manga_save_notification(self, entry):
+        """Merge one processed notification onto a fresh registry
+        read, so a checker report made while REST work was in
+        flight survives."""
+        with FileLock():
+            store = self._manga_load_store()
+            for index, current in enumerate(
+                    store["notifications"]):
+                if current["id"] == entry["id"]:
+                    store["notifications"][index] = entry
+                    break
+            else:
+                store["notifications"].append(entry)
+            self._manga_save_store(store)
+
+    def _manga_refuse(self, entry, reason):
+        entry["status"] = "refused"
+        entry["error"] = reason
+        entry["next_attempt_at"] = None
+        self._manga_save_notification(entry)
+        log("manga notification %s refused: %s"
+            % (entry["id"], reason))
+        return "refused"
+
+    def _manga_retry_or_fail(self, entry, now, reason):
+        entry["error"] = reason
+        if entry["attempts"] >= fmanga.MAX_ATTEMPTS:
+            entry["status"] = "failed"
+            entry["next_attempt_at"] = None
+            self._manga_save_notification(entry)
+            log("manga notification %s failed after %d attempts: %s"
+                % (entry["id"], entry["attempts"], reason))
+            return "failed"
+        delay = min(60 * (2 ** max(0, entry["attempts"] - 1)),
+                    1800)
+        entry["status"] = "pending"
+        entry["next_attempt_at"] = now + delay
+        self._manga_save_notification(entry)
+        log("manga notification %s deferred: %s"
+            % (entry["id"], reason))
+        return "pending"
+
+    def process_manga_notifications_once(self, now=None):
+        """Send every pending manga notification to the configured
+        channel. Returns how many were sent. Destination and text
+        come from the owner config + validated fields only."""
+        now = time.time() if now is None else now
+        sent = 0
+        with self._manga_lock:
+            config = self._manga_config()
+            if config is None:
+                return 0
+            store = self._manga_load_store()
+            for entry in list(store["notifications"]):
+                if entry["status"] != "pending":
+                    continue
+                if entry["next_attempt_at"] \
+                        and entry["next_attempt_at"] > now:
+                    continue
+                # Dedupe against history: same key already sent.
+                if any(other["id"] != entry["id"]
+                       and other["dedupe_key"]
+                       == entry["dedupe_key"]
+                       and other["status"] == "sent"
+                       for other in store["notifications"]):
+                    self._manga_refuse(entry, "duplicate")
+                    continue
+                eff = self.effective_settings(
+                    guild_id=config["guild_id"],
+                    channel_id=config["channel_id"])
+                if eff.get("quiet"):
+                    self._manga_refuse(entry, "channel is quiet")
+                    continue
+                text = sanitize_text(
+                    fmanga.notification_text(entry))
+                if _secret_hit([text], self.token, None) \
+                        or never_share_hit(
+                            [text],
+                            eff.get("privacy.never_share") or []):
+                    self._manga_refuse(
+                        entry, "text contains a secret or "
+                        "never-share phrase")
+                    continue
+                entry["attempts"] += 1
+                entry["last_attempt_at"] = now
+                entry["error"] = None
+                self._manga_save_notification(entry)
+                try:
+                    status, payload = self.api.get_channel(
+                        config["channel_id"])
+                except Exception as e:
+                    self._manga_retry_or_fail(
+                        entry, now, "channel check failed (%s)"
+                        % type(e).__name__)
+                    continue
+                if status != 200 or not isinstance(payload, dict):
+                    if status == 429 or (status or 0) >= 500 \
+                            or status is None:
+                        self._manga_retry_or_fail(
+                            entry, now,
+                            "channel check got HTTP %s" % status)
+                    else:
+                        entry["status"] = "failed"
+                        entry["error"] = \
+                            "channel check got HTTP %s" % status
+                        entry["next_attempt_at"] = None
+                        self._manga_save_notification(entry)
+                        log("manga notification %s failed: %s"
+                            % (entry["id"], entry["error"]))
+                    continue
+                if str(payload.get("guild_id") or "") \
+                        != config["guild_id"]:
+                    self._manga_refuse(
+                        entry, "channel does not belong to the "
+                        "configured guild")
+                    continue
+                nonce = "manga-" + hashlib.sha256(
+                    entry["id"].encode("utf-8")).hexdigest()[:24]
+                try:
+                    status, payload = self.api.send_message(
+                        config["channel_id"], text, None, nonce)
+                except Exception as e:
+                    self._manga_retry_or_fail(
+                        entry, now, "send failed (%s)"
+                        % type(e).__name__)
+                    continue
+                if status in (200, 201):
+                    entry["status"] = "sent"
+                    entry["sent_at"] = now
+                    entry["next_attempt_at"] = None
+                    entry["error"] = None
+                    if isinstance(payload, dict) \
+                            and payload.get("id"):
+                        entry["message_id"] = str(payload["id"])
+                    self._manga_save_notification(entry)
+                    sent += 1
+                    log("manga notification %s sent: %s %s "
+                        "channel %s message %s" % (
+                            entry["id"], entry["kind"],
+                            entry["manga_id"],
+                            config["channel_id"],
+                            entry["message_id"] or "-"))
+                elif status == 429 or (status or 0) >= 500 \
+                        or status is None:
+                    self._manga_retry_or_fail(
+                        entry, now, "send got HTTP %s" % status)
+                else:
+                    entry["status"] = "failed"
+                    entry["error"] = "send got HTTP %s" % status
+                    entry["next_attempt_at"] = None
+                    self._manga_save_notification(entry)
+                    log("manga notification %s failed: %s"
+                        % (entry["id"], entry["error"]))
+        return sent
+
+    def manga_tick(self, now=None):
+        """Throttled manga pass: expire unreported checks, issue
+        due checks (manga_due.json for the hook), and send pending
+        notifications on a daemon thread."""
+        now = time.time() if now is None else now
+        if now - self._manga_last < MANGA_TICK_SECS:
+            return
+        self._manga_last = now
+        if self._manga_config() is None:
+            return
+        with FileLock():
+            store = self._manga_load_store()
+            before = json.dumps(store, sort_keys=True)
+            fmanga.expire_checks(store, now)
+            fmanga.issue_due_checks(store, now)
+            if json.dumps(store, sort_keys=True) != before:
+                self._manga_save_store(store)
+            self._manga_write_due(store, now)
+            pending = any(
+                e["status"] == "pending"
+                and not (e["next_attempt_at"]
+                         and e["next_attempt_at"] > now)
+                for e in store["notifications"])
+        if not pending:
+            return
+        if self._manga_thread is not None \
+                and self._manga_thread.is_alive():
+            return
+
+        def run():
+            try:
+                self.process_manga_notifications_once()
+            except Exception as e:
+                log("manga notification pass failed (%s)"
+                    % type(e).__name__)
+
+        self._manga_thread = threading.Thread(
+            target=run, name="manga-notifications", daemon=True)
+        self._manga_thread.start()
 
     # -- queue side ---------------------------------------------------
     def _record_main_relay_locked(self, item, eff, owner_nonce,
@@ -3443,6 +4437,21 @@ class Monitor:
                     if shared and item.get("guild_id") else None,
                     restrict_channel=item["channel_id"]
                     if shared and not item.get("guild_id") else None)
+            # Manga card: only in the configured guild or the
+            # owner's DM, so the shared registry never surfaces in
+            # other guilds or non-owner DMs.
+            item["manga"] = None
+            if item.get("kind") in ("mention", "dm") \
+                    and not item.get("author_bot"):
+                manga_config = self._manga_config()
+                if manga_config is not None and (
+                        str(item.get("guild_id") or "")
+                        == manga_config["guild_id"]
+                        or (item.get("channel_type") == 1
+                            and str(item.get("author_id"))
+                            == self.owner_id)):
+                    item["manga"] = fmanga.card(
+                        self._manga_load_store(), manga_config)
             # Settings card + owner-DM stamp, fresh at queue time.
             # owner_dm is the wake-alone binding: only a DM whose
             # verified author is the owner carries it.
@@ -3627,11 +4636,20 @@ class Monitor:
             else None
         eff = self.effective_settings(guild_id=guild_id,
                                       channel_id=channel_id)
+        # Role-mention wake needs the bot's own roles in this guild;
+        # fetch them once (then gateway member updates keep them
+        # current) only when a message actually mentions a role.
+        bot_role_ids = None
+        if guild_id and data.get("channel_type") == 0:
+            if mentioned_role_ids(data):
+                self._refresh_bot_roles(guild_id)
+            bot_role_ids = self.bot_role_ids(guild_id)
         if author.get("bot"):
             # Bots never run commands or match watches; they queue
             # only when who.bots allows and they address the bot.
             item = classify_message(data, self.bot_id, self.owner_id,
-                                    settings=eff)
+                                    settings=eff,
+                                    bot_role_ids=bot_role_ids)
             if item is None:
                 return "ignored"
             item["history"] = history
@@ -3666,7 +4684,8 @@ class Monitor:
                      and self.follow_ups.active(channel_id, author_id,
                                                 now))
         item = classify_message(data, self.bot_id, self.owner_id,
-                                follow_up=follow_up, settings=eff)
+                                follow_up=follow_up, settings=eff,
+                                bot_role_ids=bot_role_ids)
         if item is None:
             # Not a trigger on its own; still a fragment when the
             # author has an open burst in this channel.
@@ -4384,6 +5403,7 @@ class Monitor:
                     and not plan["attachment_files"] \
                     and plan.get("schedule") is None \
                     and plan.get("settings") is None \
+                    and plan.get("manga") is None \
                     and plan.get("proactive") is None \
                     and plan.get("update") is None:
                 # Attachments-only entry whose files were all
@@ -4399,6 +5419,7 @@ class Monitor:
             update_pending = False
             if plan.get("settings") is not None \
                     or plan.get("schedule") is not None \
+                    or plan.get("manga") is not None \
                     or plan.get("proactive") is not None \
                     or plan.get("update") is not None:
                 # Settings first, then proactive, then schedule.
@@ -4423,6 +5444,11 @@ class Monitor:
                         nonces.get(item_id) or "")
                     if not ok:
                         errors.append(error)
+                if plan.get("manga") is not None:
+                    ok, line = self.apply_manga(
+                        item, plan["manga"],
+                        nonces.get(item_id) or "")
+                    (confirmations if ok else errors).append(line)
                 if plan.get("update") is not None and not errors:
                     ok, line = self.apply_update_action(item)
                     if ok:
@@ -5567,6 +6593,18 @@ class Monitor:
                 self.ops_tick()
             except Exception as e:
                 log("ops tick error: %s" % type(e).__name__)
+            try:
+                self.reaction_roles_tick()
+            except Exception as e:
+                log("reaction roles tick error: %s" % type(e).__name__)
+            try:
+                self.announcements_tick()
+            except Exception as e:
+                log("announcements tick error: %s" % type(e).__name__)
+            try:
+                self.manga_tick()
+            except Exception as e:
+                log("manga tick error: %s" % type(e).__name__)
             self.stop.wait(1.0)
 
     # -- missed-message backfill ---------------------------------------
@@ -6078,6 +7116,10 @@ class Monitor:
                             self.bot_id = str(user["id"])
                         for guild in (data or {}).get("guilds") or []:
                             self.note_guild(guild)
+                        self._start_bot_role_refresh(
+                            g["id"] for g
+                            in (data or {}).get("guilds") or []
+                            if isinstance(g, dict) and g.get("id"))
                         log("gateway: READY as %s (%s), %d guild(s)" % (
                             user.get("username"), self.bot_id,
                             len((data or {}).get("guilds") or [])))
@@ -6097,6 +7139,13 @@ class Monitor:
                         await self._publish_presence(ws)
                     elif event in ("GUILD_CREATE", "GUILD_SYNC"):
                         self.note_guild(data)
+                        if isinstance(data, dict) and data.get("id"):
+                            self._start_bot_role_refresh([data["id"]])
+                    elif event in ("GUILD_MEMBER_ADD",
+                                   "GUILD_MEMBER_UPDATE"):
+                        self.note_guild_member(data)
+                    elif event == "GUILD_MEMBER_REMOVE":
+                        self.note_guild_member(data, removed=True)
                     elif event == "GUILD_UPDATE":
                         self.note_guild(data)
                     elif event in ("GUILD_ROLE_CREATE",
@@ -6112,6 +7161,17 @@ class Monitor:
                         # burst_loop queues after the quiet wait.
                         if self._note_seen(data):
                             self.handle_message(data)
+                    elif event in ("MESSAGE_REACTION_ADD",
+                                   "MESSAGE_REACTION_REMOVE",
+                                   "MESSAGE_REACTION_REMOVE_ALL",
+                                   "MESSAGE_REACTION_REMOVE_EMOJI"):
+                        # Reaction-role panels: REST work, so off
+                        # the gateway loop. No panels configured ->
+                        # the handler returns after one file read.
+                        threading.Thread(
+                            target=self.handle_reaction_event,
+                            args=(event, data),
+                            name="reaction-role", daemon=True).start()
                 elif op == 7:  # Reconnect: drop socket, resume on new one
                     log("gateway: reconnect requested")
                     await self._gateway_close(ws)

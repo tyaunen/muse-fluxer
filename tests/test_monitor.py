@@ -53,6 +53,43 @@ class ClassifyTest(unittest.TestCase):
         self.assertIsNone(monitor.classify_message(
             msg(mentions=[{"id": OTHER}]), BOT, OWNER))
 
+    def test_role_mention_queued(self):
+        # Mentioning a role the bot holds wakes like a user mention.
+        item = monitor.classify_message(
+            msg(content="<@&7000> hi", mention_roles=["7000"]),
+            BOT, OWNER, bot_role_ids={"7000", "7001"})
+        self.assertIsNotNone(item)
+        self.assertEqual(item["kind"], "mention")
+        self.assertEqual(item["trigger"], "mention")
+        # Content alone (no mention_roles array) also counts.
+        item = monitor.classify_message(
+            msg(content="<@&7000> hi"), BOT, OWNER,
+            bot_role_ids={"7000"})
+        self.assertIsNotNone(item)
+
+    def test_role_mention_ignored_cases(self):
+        # A role the bot does not hold.
+        self.assertIsNone(monitor.classify_message(
+            msg(content="<@&7999> hi", mention_roles=["7999"]),
+            BOT, OWNER, bot_role_ids={"7000"}))
+        # Unknown bot roles: no guessing.
+        self.assertIsNone(monitor.classify_message(
+            msg(content="<@&7000> hi", mention_roles=["7000"]),
+            BOT, OWNER))
+        # The @everyone role (id == guild id) never wakes, even
+        # listed among the bot's roles; neither does @everyone.
+        self.assertIsNone(monitor.classify_message(
+            msg(content="<@&3000> hi", mention_roles=["3000"]),
+            BOT, OWNER, bot_role_ids={"3000", "7000"}))
+        self.assertIsNone(monitor.classify_message(
+            msg(content="@everyone hi", mention_everyone=True),
+            BOT, OWNER, bot_role_ids={"7000"}))
+        # Group DMs have no roles.
+        self.assertIsNone(monitor.classify_message(
+            msg(channel_type=3, guild_id=None,
+                content="<@&7000> hi", mention_roles=["7000"]),
+            BOT, OWNER, bot_role_ids={"7000"}))
+
     def test_reply_to_bot_queued(self):
         item = monitor.classify_message(
             msg(type=19,

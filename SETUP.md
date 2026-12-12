@@ -67,13 +67,15 @@ Then send (with the `INVITE:` link):
 
 ## Step 4: Register the wake hook (Muse)
 
-Register four hooks with the Muse hook runtime:
+Register these hooks with the Muse hook runtime:
 
 | Script | Every | Deliver to | Wake prompt |
 | --- | --- | --- | --- |
 | `hooks/mention-watch.sh` | 5 s | a dedicated worker chat, not the main one | `You are muse-fluxer's reply worker. Read ~/muse-fluxer/worker-prompt.md and follow it exactly; the wake payload below is this run's work.` |
 | `hooks/watch-due.sh` | 60 s | a dedicated checker chat, not the main or worker one | `You are muse-fluxer's web watch checker. The wake payload below is your whole prompt and this run's checks; follow it exactly.` |
 | `hooks/main-relay-watch.sh` | 5 s | the MAIN chat | `Owner message relayed from Fluxer DM (see PROTOCOL.md "Main-chat relay"). The wake payload below is the owner's instruction with provenance; act on it in this main chat.` |
+| `hooks/manga-due.sh` | 60 s | a dedicated manga checker chat, not the main or worker one (only with `manga.json` configured; see README) | `You are muse-fluxer's web-manga update checker. The wake payload below is your whole prompt and this run's checks; follow it exactly.` |
+| `hooks/audit-hook.sh` | 60 s | the MAIN chat | `muse-fluxer integrity audit findings (see PROTOCOL.md "Integrity audit"). The wake payload below lists changed/added/removed files and security events by path/kind/severity only; review them with the owner and re-baseline with bin/audit.py only after that review.` |
 | `hooks/watchdog-hook.sh` | 10 min | the MAIN chat | `muse-fluxer needs attention (see TROUBLESHOOTING.md). The wake payload below summarizes the problem; diagnose with bin/doctor.py --no-dm and monitor.log, fix what you can, and tell the owner what needs them (e.g. a token reset).` |
 
 If the hook runtime only registers scripts from a fixed directory

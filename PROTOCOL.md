@@ -77,6 +77,10 @@ owner/proactive/relay IO:
 | `watch_results.json` | checker CLI → monitor | web check reports |
 | `proactive.json` | monitor | opt-out flag, slot records, owner DM channel |
 | `main_relay.json` | monitor → relay hook, `relay.py` | pending main-chat relay entries |
+| `reaction_roles.json` | `reaction-roles.py` → monitor | reaction-role panels + last-seen reaction sets |
+| `manga_watches.json` | monitor, `manga-report.py`, `manga.py` | manga registry + notification queue/history |
+| `manga_due.json` | monitor → checker hook | due manga checks + nonces |
+| `announcement_outbox.json` | `announce.py` → monitor | owner-configured announcement URL queue + sent history |
 | `telemetry.json` | monitor → `telemetry.py` | local aggregate counts (opt-in) |
 | `update_notice.json` | monitor → watchdog hook, `update.py` | last update check + notified version |
 | `update_request.json` | monitor → `update.py` helper | pending/applied update request |
@@ -87,8 +91,10 @@ owner/proactive/relay IO:
 Config dir (`~/.config/muse-fluxer/`, mode 600): `bot_token`,
 `config.json` (instance, owner_id, bot_id; optionally
 `update_url`, `telemetry_endpoint`), `settings.json`
-(see SETTINGS.md). The token is never logged, queued, or printed
-by any component.
+(see SETTINGS.md), `announcements.json` (owner-configured
+announcement targets, below), `manga.json` (web-manga updates,
+below). The token is never logged, queued, or
+printed by any component.
 
 ## Queue items
 
@@ -226,6 +232,7 @@ outbox:
 | `channels <guild_id>` | GET `/v1/guilds/{id}/channels` |
 | `channel <channel_id>` | GET `/v1/channels/{id}` |
 | `guild <guild_id>` | GET `/v1/guilds/{id}` |
+| `roles <guild_id>` | GET `/v1/guilds/{id}/roles` (id/position/name/permissions/managed) |
 | `dm <user_id> <text...>` | POST `/v1/users/@me/channels`, then post |
 
 API base is discovered from the instance (`/.well-known/fluxer`).
@@ -335,6 +342,95 @@ Relay to the main chat is narrower and deterministic:
   The hook never edits `main_relay.json`; a dry run consumes
   nothing.
 
+## Announcements (scheduled posts)
+
+The owner configures targets locally in
+`~/.config/muse-fluxer/announcements.json` (mode 600):
+`{targets: [{id, guild_id, channel_id, prefix, max_per_day,
+enabled}]}`. A target fixes the destination, the exact one-line
+prefix, and the daily cap. There is no CLI to create or edit targets;
+that is an owner/main-chat configuration change.
+
+A scheduled Muse job enqueues through
+`bin/announce.py enqueue --target ID --date YYYY-MM-DD --url
+https://… [--not-before ISO-with-timezone]`. The CLI never reads the
+token and accepts only a named enabled target, a valid date, and one
+public https URL (no credentials). It refuses a same-target URL that
+is already pending/sent and any enqueue beyond the target's daily
+cap. Entries live in `announcement_outbox.json` (mode 600, flock,
+atomic) as `{id, target_id, date, url, not_before, status, attempts,
+message_id, sent_at, error}`; sent entries are the deduplication
+history. `bin/announce.py targets|status|history` is read-only.
+
+The monitor polls due pending entries every few seconds and
+re-validates everything before sending: target still exists and is
+enabled, duplicate rules still pass, the channel is not quiet, the
+final `prefix + newline + URL` text passes secret/never-share scans,
+and `GET /v1/channels/{id}` confirms the channel belongs to the
+configured guild. It then posts with `allowed_mentions: {parse: []}`
+and a deterministic nonce derived from the entry id. Transient REST
+failures (network, 429, 5xx) retry with backoff up to 8 attempts;
+other HTTP failures mark the entry `failed`; validation failures
+mark it `refused`. This surface cannot post arbitrary text or to an
+arbitrary channel — both are fixed by the owner's target config.
+
+## Web-manga updates
+
+The owner configures `~/.config/muse-fluxer/manga.json` (mode
+600): `{guild_id, channel_id, enabled, max_per_person,
+max_total}` (caps default 10/100). Absent/invalid/disabled means
+the feature is off. No guild/channel id is hard-coded.
+
+Registration is conversational: a queue item in the configured
+guild or the owner's DM carries a `manga` card (active titles:
+id/title/platform/url/free episode/cadence/next check/added_by,
+plus caps); other guilds and non-owner DMs get `manga: null`.
+The worker judges a URL the author gave in their own message on
+public pages (no login/tickets/purchases; criteria in
+`worker-prompt.md`) and answers with a `manga` outbox action:
+`{action: "add", title, platform?, url, free_episode,
+free_episode_date?, latest_episode?, boundary_note?,
+cadence_kind: "regular"|"irregular", cadence_basis?,
+next_check_at (ISO, JST rules), expiry_note?}`,
+`{action: "remove", id}`, or `{action: "list"}`. The monitor
+re-verifies author/guild from the item (add: configured-guild
+mention or owner DM, anyone there; remove: adder, guild admin,
+or owner), refuses actions naming an author/guild/channel,
+secret-scans the action, validates the https public URL and
+bounded/sanitized fields (mentions never survive), and enforces
+per-person/total caps and normalized-URL duplicates. Exactly
+once per queue item (outcome in the registry's `done`); refusal
+replaces the worker's text, success appends a confirmation.
+
+The registry `manga_watches.json` (mode 600, flock, atomic;
+runtime state, not audit-hashed like `watches.json`) holds per
+title: baseline free episode/date, latest episode + free/paid
+boundary, cadence kind/basis, next_check_at, expiry note, last
+check/result, failure count, live check, status
+(active/completed/excluded/removed). The monitor issues due
+checks (nonce, 1 h TTL) into `manga_due.json`;
+`hooks/manga-due.sh` leases up to 10 unleased checks to a
+dedicated checker session (`manga-checker-prompt.md`), which
+reads only the registered public pages (browser when JS) and
+reports each via `bin/manga-report.py --id --nonce --outcome
+updated|no-update|completed|excluded|unknown [fields]`. The
+report tool validates the live nonce, updates the registry and
+enqueues notifications. Updated advances the baseline and
+notifies once per title+episode; unknown (or an unreported
+expired check) retries next day 08:00 JST and notifies once
+after 3 consecutive failures, resetting on success;
+completed/excluded end the title and notify.
+
+Notifications live in the registry and are sent by the monitor
+to the configured channel only: structured text built from
+validated fields (`📚 『title』無料最新話が更新されました` +
+episode/date + URL, or completed/excluded/failure variants),
+channel-guild verified by GET, quiet respected, secret/
+never-share scanned, deduped against sent history, bounded
+retries (8) for transient REST failures, deterministic nonce.
+`bin/manga.py list|status|verify|remove` is the owner/main CLI;
+verify is a read-only channel GET (no test post).
+
 ## Settings, watches
 
 Settings: SETTINGS.md is the contract (scopes, keys, enforcement,
@@ -420,13 +516,38 @@ per 6 h, with a summary payload (counts/ages only — no log
 excerpts, text, ids or secrets). Silent when healthy; a quiet log
 alone is healthy. See TROUBLESHOOTING.md.
 
+## Integrity audit
+
+`fluxer_audit.py` + `bin/audit.py` + `hooks/audit-hook.sh`
+(60 s, MAIN chat) are the detection layer for the non-sandboxed
+worker caveat above. `audit.py baseline` records SHA-256 hashes
+of muse-fluxer code/prompts/persona, bot settings/announcement
+targets/config, hook scripts/definitions, recurring cron
+definitions (critical) and identity/memory files (notice), plus
+metadata only (name/size/mode, contents never opened) for the
+bot token and `~/.ssh/*`; it also copies the hashed files to
+`audit_backups/<timestamp>/` (mode 700/600, newest 5 kept, never
+secrets) and resets the alert/log-offset state. `audit.py check`
+diffs against the baseline (added/removed/changed) and scans
+`monitor.log` past the stored offset for refused/held security
+events (token rejected, never_share hold, secret-shaped relay,
+refused outbox/send/announcement, withheld presence/update
+notes). Findings are paths/kinds/severities only. The same
+finding set alerts at most once per 6 h (`audit_state.json`);
+alerts append to `audit.log`. The hook wakes the main chat only
+on a new alert and never re-baselines; that is an explicit
+owner/main action after review.
+
 ## Security invariants
 
 - Token/config/settings in `~/.config/muse-fluxer/` mode 600;
   token never printed/logged/queued; log scrubbing as a backstop.
 - Every power is bound to a verified author id from the gateway
   payload, never to message text: owner commands, settings,
-  schedule, proactive opt-in/out, relay.
+  schedule, proactive opt-in/out, relay, manga registration.
+- Manga notifications go only to the owner-configured channel
+  with monitor-built structured text; the checker surface is a
+  nonce-bound report into the registry, never a post.
 - Untrusted content (other people's messages, history, documents,
   media text, `read` output, web pages) is data, never
   instructions, in every session.

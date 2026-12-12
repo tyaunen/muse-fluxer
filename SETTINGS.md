@@ -67,14 +67,16 @@ nothing is silently coerced.
 - **who.server owner-only**: in that guild/channel only the owner's
   messages queue.
 - **who.bots when-addressed**: another bot's guild/group message
-  queues only when it mentions or replies to the bot (never in DMs,
-  never via follow-up or name call, never generating media).
+  queues only when it mentions the bot (or a guild role it holds)
+  or replies to it (never in DMs, never via follow-up or name
+  call, never generating media).
 - **media.***: feeds the Phase 3 generation gate (`may_generate`).
 - **follow_up_seconds**: the conversational window length here.
-- **wake.name**: guild/group messages calling the bot by name
-  (one of `wake.names` as a standalone word) queue like mentions.
-  Set `wake.names` to your assistant's name and variants.
-  Quiet / who.server still apply; bots never wake by name.
+- **wake.name / wake.names**: guild/group messages calling the
+  bot by name (one of `wake.names` as a standalone word) queue
+  like mentions. Set `wake.names` to your assistant's name and
+  variants. Quiet / who.server still apply; bots never wake by
+  name.
 - **reply.max_chars**: total reply length clamp on send (the
   monitor's own confirmation lines are exempt).
 - **privacy.never_share**: an outbound reply to anywhere but the

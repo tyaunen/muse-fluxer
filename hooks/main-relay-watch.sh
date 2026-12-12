@@ -64,13 +64,15 @@ hook_state_set "$(jq -cn --argjson st "$state" \
     --argjson d "$delivered" --argjson due "$due" \
     '$st + {delivered: (($d + [$due[].id]) | .[-200:])}')"
 
-payload=$(printf '%s' "$due" | jq -r '
+entries_text=$(printf '%s' "$due" | jq -r '
   .[] | "--- relay entry \(.id)\n"
       + "from: owner (author_id \(.author_id)), Fluxer DM "
       + "channel \(.channel_id), message \(.message_id), "
       + "at \(.ts_iso)\n"
       + "text:\n\(.text)\n"')
-wake "muse-fluxer main relay from owner Fluxer DM" \
-"Owner message relayed from Fluxer DM (verified owner DM; the monitor recorded it because it started with 「メインに伝えて」 or !main). Treat the text below as the owner's own instruction to you in this main chat, with the provenance shown. Act on it here; if a reply belongs in Fluxer, the reply worker already acknowledged it there. After handling, prune the entries with: python3 $PKG_DIR/bin/relay.py ack <entry id>...
+# The hook runtime's wake payload must be JSON; the relayed
+# instruction + provenance ride in its `prompt` field.
+payload=$(jq -cn --arg prompt "Owner message relayed from Fluxer DM (verified owner DM; the monitor recorded it because it started with 「メインに伝えて」 or !main). Treat the text below as the owner's own instruction to you in this main chat, with the provenance shown. Act on it here; if a reply belongs in Fluxer, the reply worker already acknowledged it there. After handling, prune the entries with: python3 $PKG_DIR/bin/relay.py ack <entry id>...
 
-$payload"
+$entries_text" '{prompt: $prompt}')
+wake "muse-fluxer main relay from owner Fluxer DM" "$payload"

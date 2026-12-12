@@ -47,11 +47,13 @@ What works:
 - Owner DMs: always answered (non-owner DMs only when the
   `who.dm` setting is `anyone`; they never wake alone).
 - Server/group messages: answered when the bot is @mentioned,
-  replied to, or called by name (the `wake.names` setting,
-  default `["muse"]`, as a standalone word — compounds don't
-  count; `wake.name`, default on, toggles the feature). Set
-  `wake.names` to your assistant's name and variants, e.g.
-  `["yuki", "ユキ", "ゆき"]`. Other bots are ignored unless
+  a guild role it holds is @mentioned (the @everyone role and
+  @everyone/@here never count), it is replied to, or it is called
+  by name (the `wake.names` setting, default `["muse"]`, as a
+  standalone word — compounds don't count; `wake.name`, default
+  on, toggles the feature). Set `wake.names` to your assistant's
+  name and variants, e.g. `["yuki", "ユキ", "ゆき"]`.
+  Other bots are ignored unless
   `who.bots` is `when-addressed` (name calls never wake for bots);
   system messages are always ignored.
 - Reply threading follows the item's `trigger`: only when the
@@ -156,7 +158,7 @@ What works:
   (`owner_items.json`, mode 600, 15-minute expiry, dies with the
   item); the hook hands it alone with the nonce, and
   `bin/fluxer-api.py --for <id> --nonce <nonce> post|pin|unpin|
-  read|channels|channel|guild|dm …` is the worker's only other
+  read|channels|channel|guild|roles|dm …` is the worker's only other
   Fluxer surface — forged/expired nonces refused before the token
   is read, outbound text secret-scanned + @everyone/@here
   neutralized, `read` output wrapped in untrusted-data markers.
@@ -205,6 +207,74 @@ What works:
   problems. Doctor checks plugins, telemetry/update config, hook
   scripts and ops state files too.
 
+- Reaction roles: opt-in panels (`bin/reaction-roles.py add
+  --guild ID --channel ID --bind EMOJI=ROLE_ID[:LABEL] …`, stored in
+  `reaction_roles.json`). The monitor posts the panel message,
+  seeds one reaction per binding, and grants/revokes the bound role
+  as members add/remove reactions (`MESSAGE_REACTION_ADD`/`REMOVE`,
+  plus the remove-all/remove-emoji variants; multiple bindings per
+  panel). Changes follow the *reaction* diff against the recorded
+  last-seen set — never a full sync against members' current roles,
+  so roles granted/removed by hand are left alone — and a reconcile
+  every 5 minutes re-lists reaction users over REST to recover
+  attach/detach missed while offline (a failed grant/revoke stays
+  in the diff and is retried). Bindings are fixed by role/emoji id,
+  so renames don't break them. The bot needs `MANAGE_ROLES` with a
+  role higher than every bound role.
+
+- Announcements: owner-configured scheduled posts. Targets in
+  `~/.config/muse-fluxer/announcements.json` (mode 600) fix the
+  guild/channel, exact prefix, and daily cap; a scheduled Muse job
+  uses `bin/announce.py enqueue --target ID --date YYYY-MM-DD --url
+  https://… [--not-before ISO]` to queue one https URL in
+  `announcement_outbox.json`. It cannot choose a channel or free-form
+  text. The monitor re-validates the target, channel guild, quiet
+  setting, same-day/same-URL duplicates, and secret/never-share
+  before sending `prefix + newline + URL`, with bounded retries for
+  transient REST failures. `bin/announce.py targets|status|history`
+  inspects targets and the deduplication history.
+
+- Web-manga updates: owner-configured
+  `~/.config/muse-fluxer/manga.json` (mode 600) fixes one guild,
+  one notification channel, and caps (default 10 titles per
+  person, 100 total). Anyone in that guild (or the owner in DM)
+  can mention the bot with a manga URL; the worker judges it on
+  public pages only (no login/tickets/purchases) and registers
+  the newest **free** episode (無料最新話) through a
+  monitor-validated `manga` outbox action — author/guild are
+  re-verified from the queue item, duplicate URLs and caps are
+  enforced, and removal is adder/admin/owner only. The registry
+  (`manga_watches.json`, mode 600) holds baseline, cadence,
+  next check (JST: known update time +5 min, else update-day
+  08:00 then daily 08:00, irregular daily 08:00) and failure
+  counts. Due checks are issued into `manga_due.json`;
+  `hooks/manga-due.sh` (60 s, dedicated checker chat) leases up
+  to 10 and wakes the checker (`manga-checker-prompt.md`), which
+  reports via `bin/manga-report.py`
+  (updated/no-update/completed/excluded/unknown, live nonce
+  required). Unknowns retry next day 08:00 JST and notify once
+  after 3 in a row. Notifications are structured text the
+  monitor builds from validated fields and sends to the
+  configured channel only (channel-guild, quiet, secret/
+  never-share and dedupe checked, bounded retries) — neither
+  worker nor checker can choose a channel or free-form text.
+  `bin/manga.py list|status|verify|remove` inspects it; verify
+  is a read-only channel GET, never a test post.
+
+- Integrity audit: `bin/audit.py baseline|check|status` snapshots
+  SHA-256 hashes of the code, prompts, persona, bot settings,
+  hook scripts/definitions, recurring cron definitions and
+  identity/memory files (token and SSH keys as metadata only,
+  contents never read), keeps a small local backup of the hashed
+  files under `audit_backups/` (never secrets), and scans new
+  `monitor.log` lines for refused/held security events.
+  `hooks/audit-hook.sh` polls it and wakes the MAIN chat only on a
+  new finding (same set at most once per 6 h). Findings carry
+  paths/kinds/severities only. Re-baselining is an explicit
+  owner/main action after reviewing a finding — the hook never
+  does it. This is detection for the residual risk that a worker
+  follows an injection into its shell; it does not sandbox it.
+
 Not ported from muse-discord: owner-command channel-name
 resolution (fluxer-api targets are ids the owner/worker resolved,
 bound by nonce + wake-alone + prompt rule). (Fluxer has no slash
@@ -236,6 +306,8 @@ invite link, register the wake hook, start `./watchdog.sh`.
 | `bin/install.sh` | .venv + websockets + config dir |
 | `hooks/mention-watch.sh` | Muse wake hook (reply worker) |
 | `hooks/watch-due.sh` | Muse wake hook (web watch checker) |
+| `hooks/manga-due.sh` | Muse wake hook (manga update checker) |
+| `hooks/audit-hook.sh` | Muse alert hook (integrity audit, MAIN chat) |
 | `hooks/main-relay-watch.sh` | Muse wake hook (main-chat relay) |
 | `hooks/watchdog-hook.sh` | Muse alert hook (monitor health, MAIN chat) |
 | `plugins/` | Local plugins (off by default; see plugins/README.md) |
@@ -250,6 +322,16 @@ invite link, register the wake hook, start `./watchdog.sh`.
 | `PROTOCOL.md` | The file protocol / interface contract |
 | `bin/watch-report.py` | Checker-side web watch report |
 | `fluxer_settings.py` | Settings store (scopes, validation, history) |
+| `fluxer_reaction_roles.py` | Reaction-role panels (validation, diff) |
+| `bin/reaction-roles.py` | Reaction-role panel CLI (list/add/remove) |
+| `fluxer_announcements.py` | Announcement target/queue validation |
+| `bin/announce.py` | Announcement enqueue/status/history CLI |
+| `fluxer_manga.py` | Manga config/registry validation, reports, notifications |
+| `bin/manga.py` | Manga list/status/verify/remove CLI |
+| `bin/manga-report.py` | Checker-side manga check report |
+| `manga-checker-prompt.md` | Manga checker instructions |
+| `fluxer_audit.py` | Integrity audit (hash baseline, log scan) |
+| `bin/audit.py` | Audit baseline/check/status CLI |
 | `bin/settings.py` | Settings CLI (show/set/unset/validate/history/undo) |
 | `SETTINGS.md` | Settings keys, enforcement, authorization |
 | `watch-checker-prompt.md` | Web watch checker instructions |
@@ -260,10 +342,13 @@ invite link, register the wake hook, start `./watchdog.sh`.
 
 Runtime state (queue, outbox, nonces, owner_items, proactive,
 main_relay, telemetry, update_notice, update_request, state,
-watches, watch_due, watch_results, log, pid,
+watches, watch_due, watch_results, reaction_roles,
+announcement_outbox, manga_watches, manga_due, audit_baseline,
+audit_state, audit.log, audit_backups/, log, pid,
 downloaded `media/`, worker-made `generated/`) lives in the
 package dir; secrets and `settings.json` live in
-`~/.config/muse-fluxer/`. Optional system tools, used when
+`~/.config/muse-fluxer/` (with `announcements.json` / `manga.json`
+when configured). Optional system tools, used when
 present: `ffmpeg`/`ffprobe` (video frames, image compression),
 `pdftotext` (PDF text); PIL/python-docx are used when importable
 but are not dependencies.

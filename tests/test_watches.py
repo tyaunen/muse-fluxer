@@ -784,15 +784,18 @@ class HookTest(unittest.TestCase):
         first = self.run_hook("watch-due.sh")
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertIn("WAKE", first.stdout)
-        self.assertIn("web watch checker", first.stdout)
-        self.assertIn("watch-report.py", first.stdout)
-        self.assertIn('"id":"w1"', first.stdout)
-        self.assertIn('"id":"w3"', first.stdout)
-        self.assertNotIn('"id":"w2"', first.stdout)
+        # Wake payload is JSON; the checker prompt rides in `prompt`.
+        prompt = self.payload_of(first)["prompt"]
+        self.assertIn("web watch checker", prompt)
+        self.assertIn("watch-report.py", prompt)
+        self.assertIn('"id":"w1"', prompt)
+        self.assertIn('"id":"w3"', prompt)
+        self.assertNotIn('"id":"w2"', prompt)
         # Leased group ga; next run wakes group gb alone.
         second = self.run_hook("watch-due.sh")
-        self.assertIn('"id":"w2"', second.stdout)
-        self.assertNotIn('"id":"w1"', second.stdout)
+        prompt = self.payload_of(second)["prompt"]
+        self.assertIn('"id":"w2"', prompt)
+        self.assertNotIn('"id":"w1"', prompt)
         # Everything leased: silent, no double-check.
         third = self.run_hook("watch-due.sh")
         self.assertIn("SILENT", third.stdout)
