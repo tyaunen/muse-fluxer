@@ -3,6 +3,7 @@ window, burst coalescing, parts, reactions, typing. No network:
 REST is mocked by replacing Monitor.api methods."""
 import importlib.util
 import os
+import threading
 import unittest
 
 PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -239,6 +240,43 @@ class HandleMessageTest(unittest.TestCase):
         self.assertEqual(mon.handle_message(msg(id="3"), now=1000),
                          "ignored")
 
+
+    def test_thread_role_mention_joins_and_queues(self):
+        # A role mention inside a forum post (public thread) wakes,
+        # learns the parent channel, and joins the thread once.
+        mon = self.make_monitor()
+        mon.guilds["3000"] = {"bot_role_ids": {"7000"}}
+        joined = []
+        done = threading.Event()
+
+        def join(channel_id):
+            joined.append(channel_id)
+            done.set()
+            return 204, None
+
+        mon.api.join_thread = join
+        mon.api.get_channel = lambda cid: (
+            200, {"id": cid, "type": 11, "parent_id": "1500",
+                  "guild_id": "3000"})
+        action = mon.handle_message(
+            msg(id="1", channel_id="2100", channel_type=11,
+                content="<@&7000> こっち来て",
+                mention_roles=["7000"]), now=100)
+        self.assertEqual(action, "new")
+        self.assertTrue(done.wait(5))
+        self.assertEqual(joined, ["2100"])
+        ready = mon.bursts.due(now=200)
+        self.assertEqual(len(ready), 1)
+        self.assertEqual(ready[0]["channel_type"], 11)
+        self.assertEqual(ready[0]["parent_id"], "1500")
+        self.assertEqual(ready[0]["trigger"], "mention")
+        # A name call alone in the thread does not wake or re-join.
+        self.assertEqual(
+            mon.handle_message(
+                msg(id="2", channel_id="2100", channel_type=11,
+                    content="muse、いる？"), now=300),
+            "ignored")
+        self.assertEqual(joined, ["2100"])
 
 class PartsTest(unittest.TestCase):
     def plan(self, entry, queue_item=None):

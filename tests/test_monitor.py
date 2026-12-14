@@ -100,6 +100,49 @@ class ClassifyTest(unittest.TestCase):
         self.assertIsNotNone(item)
         self.assertEqual(item["reply_to"], "900")
 
+    def test_thread_and_forum_post_wake_on_mention_role_reply(self):
+        # Threads (10/11/12; a forum post is a public thread, 11)
+        # wake like guild text on a user mention, a role mention,
+        # a reply to the bot, and a follow-up window.
+        for ctype in (10, 11, 12):
+            item = monitor.classify_message(
+                msg(channel_type=ctype, mentions=[{"id": BOT}]),
+                BOT, OWNER)
+            self.assertIsNotNone(item, ctype)
+            self.assertEqual(item["kind"], "mention")
+            self.assertEqual(item["trigger"], "mention")
+            item = monitor.classify_message(
+                msg(channel_type=ctype, content="<@&7000> hi",
+                    mention_roles=["7000"]),
+                BOT, OWNER, bot_role_ids={"7000"})
+            self.assertIsNotNone(item, ctype)
+            self.assertEqual(item["trigger"], "mention")
+            item = monitor.classify_message(
+                msg(channel_type=ctype, type=19,
+                    referenced_message={
+                        "id": "900",
+                        "author": {"id": BOT, "username": "the assistant"}}),
+                BOT, OWNER)
+            self.assertIsNotNone(item, ctype)
+            self.assertEqual(item["trigger"], "reply")
+            item = monitor.classify_message(
+                msg(channel_type=ctype), BOT, OWNER, follow_up=True)
+            self.assertIsNotNone(item, ctype)
+            self.assertEqual(item["trigger"], "follow_up")
+
+    def test_thread_name_call_alone_does_not_wake(self):
+        # Owner decision: entering a thread/forum post takes a
+        # mention / role mention / reply, not a name call.
+        for ctype in (10, 11, 12):
+            self.assertIsNone(monitor.classify_message(
+                msg(channel_type=ctype, content="muse、いる？"),
+                BOT, OWNER), ctype)
+        # The forum/media parent itself (15/16) has no messages.
+        for ctype in (15, 16):
+            self.assertIsNone(monitor.classify_message(
+                msg(channel_type=ctype, mentions=[{"id": BOT}]),
+                BOT, OWNER), ctype)
+
     def test_group_dm_mention_queued(self):
         item = monitor.classify_message(
             msg(channel_type=3, guild_id=None,

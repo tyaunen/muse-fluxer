@@ -26,7 +26,11 @@ falls back to the wider scope/default in the monitor and is reported
 by `bin/settings.py validate` and `bin/doctor.py`.
 
 Scopes: `global`, `guild:<id>`, `channel:<id>`. Resolution for a
-place is **channel > guild > global > built-in defaults**.
+place is **channel > guild > global > built-in defaults**. A
+thread / forum post also inherits its parent channel's scope:
+**thread channel > parent channel > guild > global**, so quieting
+(or styling) a forum channel covers its posts unless a post has
+its own channel scope.
 
 ## Keys
 

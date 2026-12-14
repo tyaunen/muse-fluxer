@@ -108,7 +108,16 @@ how it woke: calling the bot by name (setting `wake.names`,
 default ["muse"]; `wake.name`, default on) queues like a mention,
 and so does
 mentioning a guild role the bot holds (the @everyone role never
-counts). Threading is
+counts). Threads and forum posts (channel types 10/11/12; a forum
+post is a public thread) work like guild text channels for a user
+mention, a role mention, a reply to the bot and the follow-up
+window — the monitor also joins the thread (PUT
+/channels/{id}/thread-members/@me) when one of those wakes it, so
+later messages keep arriving — but a name call alone never wakes
+in a thread (owner decision 2026-12-14: a thread/forum post is
+entered by mentioning the bot or its role, not by name). A thread
+inherits its parent channel's settings scope between its own
+channel scope and the guild scope. Threading is
 monitor-enforced from the trigger: only a "reply" trigger (the
 triggering message replies to the bot) threads the answer under it;
 mention/name/follow-up/DM answers post as plain standalone messages
@@ -217,6 +226,10 @@ ANNOUNCEMENT_TICK_SECS = 5
 # and due-check list (package dir, mode 600).
 MANGA_CONFIG_PATH = os.path.join(CONFIG_DIR, "manga.json")
 MANGA_STORE_PATH = os.path.join(PKG_DIR, "manga_watches.json")
+# Persona candidates (候補箱): bot statements flagged for later
+# personality review; never writes SOUL.md/persona.md by itself.
+PERSONA_CANDIDATES_PATH = os.path.join(
+    PKG_DIR, "persona_candidates.json")
 MANGA_DUE_PATH = os.path.join(PKG_DIR, "manga_due.json")
 MANGA_TICK_SECS = 5
 MEDIA_DIR = os.path.join(PKG_DIR, "media")
@@ -251,6 +264,14 @@ FLUXER_WATCH_COOLDOWN_SECS = 900   # min gap between notifications
 WEB_CHECK_TTL_SECS = 900           # a due check's nonce lifetime
 WEB_MAX_FAILS = 5                  # unknown/expired checks before giving up
 FIRE_KINDS = ("reminder", "watch-met")
+# Fluxer channel types (docs.fluxer.com/http-api/channels/ and
+# .../threads/, verified 2026-12-14): 0 guild text, 1 DM, 3 group
+# DM, 10 announcement thread, 11 public thread (every forum/media
+# post is one), 12 private thread, 15 forum / 16 media (parents
+# with no messages of their own, so they never queue directly).
+THREAD_CHANNEL_TYPES = (10, 11, 12)
+GUILD_MESSAGE_CHANNEL_TYPES = (0,) + THREAD_CHANNEL_TYPES
+SHARED_CHANNEL_TYPES = (0, 3) + THREAD_CHANNEL_TYPES
 MAX_ATTACHMENTS_IN = 5            # inbound files downloaded per item
 MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024   # per inbound attachment
 DOWNLOAD_TIMEOUT_SECS = 15
@@ -422,6 +443,7 @@ fupdate = _load_sibling("fluxer_update")
 frroles = _load_sibling("fluxer_reaction_roles")
 fann = _load_sibling("fluxer_announcements")
 fmanga = _load_sibling("fluxer_manga")
+fcandidates = _load_sibling("fluxer_persona_candidates")
 VERSION = fupdate.CURRENT_VERSION
 
 
@@ -749,6 +771,27 @@ class FluxerAPI:
         return self.request(
             "GET", "/guilds/%s/members/@me" % guild_id, None,
             timeout=10)
+
+    def join_thread(self, channel_id):
+        """PUT /v1/channels/{id}/thread-members/@me (204; joining a
+        thread the bot already belongs to also 204s; archived or
+        locked threads refuse). Sending a message in a thread also
+        adds the sender, but joining at wake time keeps later
+        messages (and the follow-up window) flowing even when the
+        worker closes the item silently."""
+        return self.request(
+            "PUT", "/channels/%s/thread-members/@me" % channel_id,
+            None, timeout=15)
+
+    def list_active_threads(self, guild_id):
+        """GET /v1/guilds/{id}/threads/active (bot token): every
+        active thread the bot can view, as {threads, members}.
+        Guild channel listings never include threads, so backfill
+        needs this to find forum posts / threads with messages
+        missed while offline."""
+        return self.request(
+            "GET", "/guilds/%s/threads/active" % guild_id, None,
+            timeout=15)
 
     def list_private_channels(self):
         """GET /v1/users/@me/channels: open DMs and group DMs."""
@@ -1191,13 +1234,15 @@ def classify_message(msg, bot_id, owner_id, follow_up=False,
       - DM (channel_type 1): the owner always; anyone else only when
         who.dm is anyone (the item is then NOT an owner DM and does
         not wake alone)
-      - guild/group: quiet suppresses everything there, owner
+      - guild/group/thread: quiet suppresses everything there, owner
         included (quiet means quiet; the owner unquiets via DM);
         who.server owner-only suppresses everyone but the owner;
         otherwise queue on mention / role mention (a guild role the
         bot holds; the @everyone role, whose id is the guild id,
         never counts, and neither do @everyone/@here) /
-        reply-to-bot / name call (wake.name, default on) / follow_up
+        reply-to-bot / name call (wake.name, default on; never in a
+        thread — threads and forum posts wake on mention / role
+        mention / reply / follow_up only) / follow_up
 
     The item's `trigger` records how it woke, strongest first:
     "reply" (replies to the bot) > "mention" > "name" > "follow_up";
@@ -1218,7 +1263,8 @@ def classify_message(msg, bot_id, owner_id, follow_up=False,
     mentioned = any(str(m.get("id")) == str(bot_id)
                     for m in (msg.get("mentions") or [])
                     if isinstance(m, dict))
-    if not mentioned and channel_type == 0 and bot_role_ids:
+    if not mentioned and channel_type in GUILD_MESSAGE_CHANNEL_TYPES \
+            and bot_role_ids:
         guild_id = str(msg.get("guild_id") or "")
         mentioned = bool(
             (mentioned_role_ids(msg) - {guild_id})
@@ -1234,14 +1280,20 @@ def classify_message(msg, bot_id, owner_id, follow_up=False,
             return None
         kind = "dm"
         trigger = "dm"
-    elif channel_type in (0, 3):  # guild text / group DM
+    elif channel_type in SHARED_CHANNEL_TYPES:
+        # Guild text / group DM / thread (incl. forum posts).
         if eff["quiet"]:
             return None
         if eff["who.server"] == "owner-only" \
                 and author_id != str(owner_id):
             return None
         # Name wake: humans only; bots still need mention/reply.
+        # Never in a thread: entering a thread/forum post takes a
+        # user mention, a role mention, or a reply to the bot
+        # (owner decision 2026-12-14), so a name mentioned in
+        # passing inside someone's post does not summon the bot.
         name_called = bool(not author.get("bot")
+                           and channel_type in (0, 3)
                            and eff.get("wake.name", True)
                            and bot_name_called(msg.get("content"),
                                        eff.get("wake.names")))
@@ -1307,6 +1359,11 @@ def _item_from_message(msg, kind, follow_up_only=False, trigger=None):
         "channel_type": channel_type,
         "guild_id": (str(msg["guild_id"]) if msg.get("guild_id")
                      else None),
+        # Parent channel of a thread / forum post, when known
+        # (gateway thread events, a channel fetch, or backfill);
+        # its settings scope sits between channel and guild.
+        "parent_id": (str(msg["parent_id"]) if msg.get("parent_id")
+                      else None),
         "kind": kind,
         # How this woke ("mention"|"reply"|"name"|"follow_up"|"dm");
         # None for a non-triggering burst fragment. Decides threading.
@@ -2047,6 +2104,7 @@ def validate_outbox_plan(entry, queue, nonces, token,
                       "schedule": None, "settings": None,
                       "manga": None,
                       "proactive": None, "update": None,
+                      "persona_candidate": None,
                       "attachments": [],
                       "attachments_invalid": 0, "attachment_files": [],
                       "attachments_sent": 0}
@@ -2099,6 +2157,19 @@ def validate_outbox_plan(entry, queue, nonces, token,
     hit = _secret_hit(parts + reactions, token, expected_nonce)
     if hit:
         return None, "text contains the %s (refused)" % hit
+    # Persona candidate (候補箱): a malformed flag never refuses the
+    # reply — it is dropped. Valid only on dm/mention items, with a
+    # quote that appears verbatim in the reply being sent.
+    persona_candidate = None
+    raw_candidate = entry.get("persona_candidate")
+    if raw_candidate is not None \
+            and item.get("kind") in ("dm", "mention"):
+        cleaned = fcandidates.clean_candidate(
+            raw_candidate, "\n".join(parts))
+        if cleaned is not None and not _secret_hit(
+                [cleaned["quote"], cleaned["note"]],
+                token, expected_nonce):
+            persona_candidate = cleaned
     return item, {"silent": False, "parts": parts,
                   "reactions": reactions, "reply_to": reply_to,
                   # Threading is decided by the trigger, not the
@@ -2109,6 +2180,7 @@ def validate_outbox_plan(entry, queue, nonces, token,
                   "manga": manga_action,
                   "proactive": proactive_action,
                   "update": update_action,
+                  "persona_candidate": persona_candidate,
                   "attachments": attachments,
                   "attachments_invalid": attachments_invalid,
                   "attachment_files": [], "attachments_sent": 0}
@@ -2297,7 +2369,7 @@ def is_owner_dm_work_item(item, owner_id):
 def is_report_attachment_item(item, owner_id, bot_id=None):
     """True when the item may carry free report-document
     attachments: a verified owner DM work item, or a guild/group
-    channel item (kind "mention", channel_type 0/3) from a non-bot
+    channel item (kind "mention", shared channel types) from a non-bot
     author — anyone who asks in channel. Non-owner DMs, bot
     authors, fires/proactive/update items: False. Re-derived from
     identity fields, never from a stamp a tampered queue entry
@@ -2310,7 +2382,7 @@ def is_report_attachment_item(item, owner_id, bot_id=None):
     if is_owner_dm_work_item(item, owner_id):
         return True
     return bool(item.get("kind") == "mention"
-                and item.get("channel_type") in (0, 3))
+                and item.get("channel_type") in SHARED_CHANNEL_TYPES)
 
 
 def report_daily_count(state, author_id, now=None):
@@ -2992,6 +3064,7 @@ def settings_card(eff, item, speaker):
     card["privacy.never_share_count"] = len(
         eff.get("privacy.never_share") or [])
     card["guild_id"] = item.get("guild_id")
+    card["parent_id"] = item.get("parent_id")
     card["channel_id"] = str(item.get("channel_id") or "")
     card["where"] = ("dm" if item.get("channel_type") == 1
                      else "guild" if item.get("guild_id") else "group")
@@ -3081,7 +3154,7 @@ def is_owner_command_item(item, owner_id):
     if kind == "dm":
         return item.get("channel_type") == 1
     if kind == "mention":
-        return item.get("channel_type") in (0, 3)
+        return item.get("channel_type") in SHARED_CHANNEL_TYPES
     if kind == "proactive":
         return item.get("channel_type") == 1
     return False
@@ -3284,6 +3357,14 @@ class Monitor:
         self.guilds = {}  # guild_id -> {owner_id, roles:{id:perms},
         #   bot_role_ids:{id} (absent = unknown), bot_roles_checked_at}
         self._bot_roles_lock = threading.Lock()
+        # Threads / forum posts: thread channel id -> parent channel
+        # id (settings inheritance + item context), learned from
+        # guild ready objects, THREAD_* events, backfill listings,
+        # or one channel fetch on a would-be trigger. _joined_threads
+        # dedupes the join call within this process.
+        self.thread_parents = {}
+        self._joined_threads = set()
+        self._thread_lock = threading.Lock()
         # Presence (Phase 5): the live gateway socket/loop, and the
         # status text last published on it (None = nothing sent).
         self._gateway_ws = None
@@ -3364,10 +3445,83 @@ class Monitor:
         self._settings_cache_key, self._settings_cache = key, store
         return store
 
-    def effective_settings(self, guild_id=None, channel_id=None):
-        return fsettings.effective(self.settings_store(),
-                                   guild_id=guild_id,
-                                   channel_id=channel_id)
+    def effective_settings(self, guild_id=None, channel_id=None,
+                           parent_channel_id=None):
+        return fsettings.effective(
+            self.settings_store(), guild_id=guild_id,
+            channel_id=channel_id,
+            parent_channel_id=parent_channel_id)
+
+    # -- threads / forum posts ---------------------------------------
+    def note_thread(self, data, deleted=False):
+        """Record a thread object (THREAD_CREATE/UPDATE, a guild
+        ready object's threads array, an active-threads listing):
+        its parent channel, for settings inheritance."""
+        if not isinstance(data, dict) or not data.get("id"):
+            return
+        channel_id = str(data["id"])
+        with self._thread_lock:
+            if deleted:
+                self.thread_parents.pop(channel_id, None)
+                self._joined_threads.discard(channel_id)
+            elif data.get("parent_id"):
+                self.thread_parents[channel_id] = str(
+                    data["parent_id"])
+                # Bounded like the history cache: threads are many,
+                # only recent parents matter.
+                while len(self.thread_parents) > 500:
+                    self.thread_parents.pop(
+                        next(iter(self.thread_parents)))
+
+    def thread_parent(self, channel_id, fetch=False):
+        """Parent channel id of a thread, or None. With fetch=True
+        and no cached parent, one GET /channels/{id} (only ever on
+        a would-be trigger, never for every thread message)."""
+        channel_id = str(channel_id or "")
+        with self._thread_lock:
+            parent = self.thread_parents.get(channel_id)
+        if parent or not fetch or not channel_id:
+            return parent
+        try:
+            status, payload = self.api.get_channel(channel_id)
+        except Exception:
+            status, payload = None, None
+        if status == 200 and isinstance(payload, dict):
+            self.note_thread(payload)
+            with self._thread_lock:
+                return self.thread_parents.get(channel_id)
+        return None
+
+    def join_thread_async(self, channel_id):
+        """Join a thread/forum post the bot was just woken in, on a
+        daemon thread (REST must not stall the gateway loop).
+        Deduped per process; a failure (archived/locked/no access)
+        is logged and retried on the next wake there — answering
+        still works, since sending in a thread also adds the
+        sender."""
+        channel_id = str(channel_id or "")
+        if not channel_id:
+            return
+        with self._thread_lock:
+            if channel_id in self._joined_threads:
+                return
+            self._joined_threads.add(channel_id)
+
+        def run():
+            try:
+                status, _payload = self.api.join_thread(channel_id)
+            except Exception:
+                status = None
+            if status in (200, 204):
+                log("joined thread %s" % channel_id)
+            else:
+                with self._thread_lock:
+                    self._joined_threads.discard(channel_id)
+                log("join thread %s failed (%s); answering anyway"
+                    % (channel_id, status))
+
+        threading.Thread(target=run, name="join-thread",
+                         daemon=True).start()
 
     def _save_settings(self, store):
         """Persist + refresh cache. Caller holds SettingsLock."""
@@ -3422,6 +3576,8 @@ class Monitor:
                     if isinstance(r, (str, int))}
                 break
         self.guilds[guild_id] = entry
+        for thread in data.get("threads") or []:
+            self.note_thread(thread)
 
     def note_guild_member(self, data, removed=False):
         """GUILD_MEMBER_ADD/UPDATE (guild member object + guild_id)
@@ -4101,7 +4257,7 @@ class Monitor:
             return False, reason + "。"
         rec, reason = fmanga.apply_add(
             store, config, fields, author_id,
-            item.get("author"), now)
+            item.get("author"), now, cap_exempt=is_owner)
         if rec is None:
             return False, reason + "。"
         return True, ("『%s』を登録しました（%s）。"
@@ -4428,7 +4584,8 @@ class Monitor:
                 return False
             if item.get("kind") in ("mention", "dm") + FIRE_KINDS:
                 # Fresh at queue time so list/cancel see the latest.
-                shared = item.get("channel_type") in (0, 3)
+                shared = item.get("channel_type") \
+                    in SHARED_CHANNEL_TYPES
                 item["watches"] = watches_summary(
                     item["author_id"],
                     include_others=item.get("kind") == "dm"
@@ -4469,7 +4626,8 @@ class Monitor:
             item.setdefault("proactive_notice", None)
             eff = self.effective_settings(
                 guild_id=item.get("guild_id"),
-                channel_id=item.get("channel_id"))
+                channel_id=item.get("channel_id"),
+                parent_channel_id=item.get("parent_id"))
             item["settings"] = settings_card(
                 eff, item, self.speaker_role(item))
             # Generation gate + single-use approval, recorded in
@@ -4634,13 +4792,37 @@ class Monitor:
                 % type(e).__name__)
         guild_id = str(data["guild_id"]) if data.get("guild_id") \
             else None
-        eff = self.effective_settings(guild_id=guild_id,
-                                      channel_id=channel_id)
+        # A thread / forum post inherits its parent channel's
+        # settings scope. The parent is cached from thread events;
+        # fetch it once only when this message could actually wake
+        # the bot (mention / role mention / reply / follow-up /
+        # !settings), never for ordinary thread traffic.
+        parent_id = None
+        if data.get("channel_type") in THREAD_CHANNEL_TYPES:
+            ref_author = ((data.get("referenced_message") or {})
+                          .get("author") or {}).get("id")
+            could_wake = bool(
+                any(str(m.get("id")) == self.bot_id
+                    for m in (data.get("mentions") or [])
+                    if isinstance(m, dict))
+                or mentioned_role_ids(data)
+                or str(ref_author) == self.bot_id
+                or parse_settings_command(data.get("content"))
+                or self.follow_ups.active(channel_id, author_id,
+                                          now))
+            parent_id = self.thread_parent(channel_id,
+                                           fetch=could_wake)
+            if parent_id:
+                data = dict(data, parent_id=parent_id)
+        eff = self.effective_settings(
+            guild_id=guild_id, channel_id=channel_id,
+            parent_channel_id=parent_id)
         # Role-mention wake needs the bot's own roles in this guild;
         # fetch them once (then gateway member updates keep them
         # current) only when a message actually mentions a role.
         bot_role_ids = None
-        if guild_id and data.get("channel_type") == 0:
+        if guild_id and data.get("channel_type") \
+                in GUILD_MESSAGE_CHANNEL_TYPES:
             if mentioned_role_ids(data):
                 self._refresh_bot_roles(guild_id)
             bot_role_ids = self.bot_role_ids(guild_id)
@@ -4656,8 +4838,10 @@ class Monitor:
             item["participants"] = merge_participants(
                 build_participants(history, [], None, None),
                 item.get("participants"))
+            if item.get("channel_type") in THREAD_CHANNEL_TYPES:
+                self.join_thread_async(channel_id)
             return self.bursts.add_trigger(item, now)
-        if data.get("channel_type") in (0, 3):
+        if data.get("channel_type") in SHARED_CHANNEL_TYPES:
             # Keyword watches inspect every guild/group message,
             # trigger or not (never the bot's or a bot's: checked
             # above; never the requester's own: checked inside).
@@ -4679,7 +4863,8 @@ class Monitor:
                 and is_proactive_opt_out(data.get("content")):
             return self._handle_proactive_opt_out(
                 data, history, now)
-        follow_up = (data.get("channel_type") in (0, 3)
+        follow_up = (data.get("channel_type")
+                     in SHARED_CHANNEL_TYPES
                      and eff["follow_up_seconds"] > 0
                      and self.follow_ups.active(channel_id, author_id,
                                                 now))
@@ -4697,6 +4882,10 @@ class Monitor:
         item["participants"] = merge_participants(
             build_participants(history, [], None, None),
             item.get("participants"))
+        if item.get("channel_type") in THREAD_CHANNEL_TYPES:
+            # Enter the thread/forum post we were called into, so
+            # the conversation (and follow-ups) keep reaching us.
+            self.join_thread_async(channel_id)
         return self.bursts.add_trigger(item, now)
 
     def _handle_settings_command(self, data, command, eff, history,
@@ -4716,7 +4905,7 @@ class Monitor:
             if not is_owner and eff["who.dm"] != "anyone":
                 return "ignored"
             kind = "dm"
-        elif channel_type in (0, 3):
+        elif channel_type in SHARED_CHANNEL_TYPES:
             if eff["quiet"]:
                 return "ignored"
             if not is_owner and eff["who.server"] == "owner-only":
@@ -4753,6 +4942,8 @@ class Monitor:
             item["settings_summary"] = fsettings.summary_text(
                 eff, guild_id=guild_id, channel_id=channel_id,
                 public=True)
+        if channel_type in THREAD_CHANNEL_TYPES:
+            self.join_thread_async(channel_id)
         return "command" if self.enqueue(item) else "duplicate"
 
     def _undo_settings(self, by):
@@ -5496,16 +5687,21 @@ class Monitor:
                     queue = read_json(QUEUE_PATH, [])
                     nonces = read_json(NONCES_PATH, {})
                 self._send_retry_at.pop(item_id, None)
-                if item.get("channel_type") in (0, 3):
+                if item.get("channel_type") in SHARED_CHANNEL_TYPES:
                     # Conversational window: this author may now
                     # follow up in this channel without a mention.
                     self.follow_ups.note_reply(
                         item["channel_id"], item["author_id"],
                         window_secs=self.effective_settings(
                             guild_id=item.get("guild_id"),
-                            channel_id=item["channel_id"])
+                            channel_id=item["channel_id"],
+                            parent_channel_id=item.get("parent_id"))
                         ["follow_up_seconds"])
                 log("answered item %s (%s)" % (item_id, detail))
+                if plan.get("persona_candidate"):
+                    # Record only once the words actually went out.
+                    self._record_persona_candidate(
+                        item, plan["persona_candidate"])
                 queued_at = item.get("queued_at") or 0
                 self.telemetry.record_reply(
                     item.get("kind"),
@@ -5574,6 +5770,45 @@ class Monitor:
         except OSError:
             self._watch_cache_key = None
         self._watch_cache = store
+
+    def _record_persona_candidate(self, item, candidate, now=None):
+        """Append a validated persona candidate (候補箱) after its
+        reply was sent. Provenance comes from the queue item, never
+        the action. Never writes SOUL.md/persona.md; promotion is a
+        reviewed step in the owner's chat. Failures only log."""
+        try:
+            provenance = {
+                "item_id": str(item.get("message_id") or ""),
+                "kind": item.get("kind"),
+                "trigger": item.get("trigger"),
+                "owner_dm": bool(
+                    item.get("channel_type") == 1
+                    and str(item.get("author_id")) == self.owner_id),
+                "author_id": item.get("author_id"),
+                "channel_id": item.get("channel_id"),
+                "guild_id": item.get("guild_id"),
+            }
+            with FileLock():
+                store = fcandidates.clean_store(
+                    read_json(PERSONA_CANDIDATES_PATH, {}))
+                status, entry = fcandidates.add_candidate(
+                    store, candidate, provenance, now=now)
+                if status == "recorded":
+                    write_json_atomic(
+                        PERSONA_CANDIDATES_PATH, store, 0o600)
+            if status == "recorded":
+                log("persona candidate %s recorded (category=%s, "
+                    "source=%s)" % (
+                        entry["id"], entry["category"],
+                        "owner-dm" if entry["owner_dm"]
+                        else entry["kind"]))
+            else:
+                log("persona candidate not recorded: %s" % status)
+            return status
+        except Exception as e:
+            log("persona candidate record failed (%s)"
+                % type(e).__name__)
+            return "error"
 
     def apply_settings(self, item, raw, nonce, now=None):
         """Apply one outbox entry's `settings` action, exactly once
@@ -6713,8 +6948,9 @@ class Monitor:
 
     def _backfill_channels(self, guild_ids):
         """{channel_id: (type, guild_id, newest message id or None)}
-        for every DM / group DM / guild text channel the bot can see,
-        plus watermarked channels the listings missed."""
+        for every DM / group DM / guild text channel / active thread
+        (incl. forum posts) the bot can see, plus watermarked
+        channels the listings missed."""
         found = OrderedDict()
         try:
             status, payload = self.api.list_private_channels()
@@ -6742,11 +6978,39 @@ class Monitor:
                         and ch.get("type") == 0:
                     found[str(ch["id"])] = (
                         0, str(gid), ch.get("last_message_id"))
+            # Threads are never in the guild channel listing; the
+            # active-threads listing is how a forum post / thread
+            # with a mention sent while offline is found. Only
+            # threads active inside the outage window survive the
+            # caller's newest-message filter, so a guild full of
+            # forum posts does not crowd out the cap.
+            list_threads = getattr(self.api, "list_active_threads",
+                                   None)
+            if list_threads is not None:
+                try:
+                    status, payload = list_threads(gid)
+                except Exception:
+                    status, payload = None, None
+                threads = payload.get("threads") \
+                    if isinstance(payload, dict) else None
+                if status == 200 and isinstance(threads, list):
+                    for ch in threads:
+                        if isinstance(ch, dict) and ch.get("id") \
+                                and ch.get("type") \
+                                in THREAD_CHANNEL_TYPES:
+                            self.note_thread(ch)
+                            found[str(ch["id"])] = (
+                                ch["type"], str(gid),
+                                ch.get("last_message_id"))
+                else:
+                    log("backfill: guild %s active thread list "
+                        "failed (%s)" % (gid, status))
         with self._seen_lock:
             marks = [(cid, dict(m)) for cid, m in
                      self._channel_marks.items()]
         for cid, mark in marks:
-            if cid not in found and mark.get("type") in (0, 1, 3):
+            if cid not in found and mark.get("type") \
+                    in (1,) + SHARED_CHANNEL_TYPES:
                 found[cid] = (mark["type"], mark.get("guild_id"), None)
         return found
 
@@ -7156,6 +7420,14 @@ class Monitor:
                     elif event == "GUILD_DELETE":
                         if isinstance(data, dict) and data.get("id"):
                             self.guilds.pop(str(data["id"]), None)
+                    elif event in ("THREAD_CREATE", "THREAD_UPDATE"):
+                        self.note_thread(data)
+                    elif event == "THREAD_DELETE":
+                        self.note_thread(data, deleted=True)
+                    elif event == "THREAD_LIST_SYNC":
+                        for thread in (data or {}).get("threads") \
+                                or []:
+                            self.note_thread(thread)
                     elif event == "MESSAGE_CREATE":
                         # Fast and IO-free: cache + burst staging.
                         # burst_loop queues after the quiet wait.

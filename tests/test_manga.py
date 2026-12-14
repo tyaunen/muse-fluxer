@@ -184,6 +184,20 @@ class MangaTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("上限", line)
 
+    def test_owner_exempt_from_caps(self):
+        self.write_config(config(per_person=2, total=3))
+        for n in range(4):  # past both the per-person and total cap
+            self.add_one(author_id=OWNER, message_id="o%d" % n,
+                         url=URL + "/o%d" % n)
+        # Everyone else is still capped (owner's titles count).
+        ok, line = self.mon.apply_manga(
+            item(author_id="666", message_id="x1"),
+            add_action(url=URL + "/x"), "nonce", now=NOW)
+        self.assertFalse(ok)
+        self.assertIn("上限", line)
+        card = fmanga.card(self.read_store(), config())
+        self.assertTrue(card["owner_cap_exempt"])
+
     def test_duplicate_normalized_url_refused(self):
         self.add_one()
         ok, line = self.mon.apply_manga(

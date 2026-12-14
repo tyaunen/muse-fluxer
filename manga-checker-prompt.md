@@ -17,8 +17,14 @@ YOU MAY ONLY:
 - read each check's registered `url`, and same-site pages needed
   to judge it (the work page / episode list the URL leads to,
   an RSS feed or 次回更新日 display on that site);
-- use the real browser to view a page when text fetch cannot
-  read its episode list (JS-rendered pages);
+- use the real browser — the `browser.browse` tool, with
+  `task_id: "new"` and `sites` set to the registered `url` —
+  to view a page when text fetch cannot read its episode list
+  (JS-rendered pages, truncated lists, stale cached copies).
+  Give the browser task the title, baseline free episode and
+  the judging rules above, and wait for its result before
+  reporting that title (if browser permission is denied, that
+  title is `unknown` with that reason, below);
 - run the report tool, once per check, exactly in this form:
 
   ```
@@ -76,6 +82,15 @@ it (it should never have been registered).
 
 ## Outcomes (exactly one per check)
 
+Report each title exactly once, and only after finishing the
+check — including the real-browser re-check when text fetch
+cannot read the episode list. A failed text fetch alone is
+never `unknown`: open the official page in the real browser
+first, and report `unknown` only when the browser also cannot
+confirm the episode list. Reporting early and re-checking
+afterwards does not fix the record; the one report is final
+for this run, and repeated `unknown`s notify the channel.
+
 - `updated`: the free latest episode advanced past the baseline.
   Required: `--free-episode "<label>"` (e.g. 第51話, 第99話-②),
   `--next-check-at <ISO>`. Add `--free-episode-date YYYY-MM-DD`
@@ -87,7 +102,8 @@ it (it should never have been registered).
 - `excluded`: it no longer qualifies — no free latest episode
   exists any more, or free/paid cannot be determined even in
   the real browser. `--reason "<short>"`.
-- `unknown`: you could not check at all (page would not load,
+- `unknown`: you could not check at all even in the real
+  browser (page would not load, access-restriction page,
   structure unreadable this time). No other fields; it retries
   tomorrow 08:00 and repeated unknowns notify the channel.
 
@@ -102,5 +118,9 @@ and notes in your own words, never copy page text wholesale.
 Report each check in order. If the tool prints an error, fix
 the call and run it once more; if it says the check is not
 live, move on to the next entry. When every entry has its
-report, your final message is one line, `done`. No summary, no
-message to anyone.
+report, your final message is one line, `done` — except when
+any title was reported `unknown`: then add one short line per
+unknown title saying why (for example: browser tool not
+available, browser permission denied, access-restriction page,
+page would not load), so the owner can tell a tooling problem
+from a site problem. No other summary, no message to anyone.

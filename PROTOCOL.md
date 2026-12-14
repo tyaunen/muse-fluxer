@@ -80,6 +80,7 @@ owner/proactive/relay IO:
 | `reaction_roles.json` | `reaction-roles.py` → monitor | reaction-role panels + last-seen reaction sets |
 | `manga_watches.json` | monitor, `manga-report.py`, `manga.py` | manga registry + notification queue/history |
 | `manga_due.json` | monitor → checker hook | due manga checks + nonces |
+| `persona_candidates.json` | monitor, `persona-candidates.py` | persona candidates (候補箱) + review outcomes |
 | `announcement_outbox.json` | `announce.py` → monitor | owner-configured announcement URL queue + sent history |
 | `telemetry.json` | monitor → `telemetry.py` | local aggregate counts (opt-in) |
 | `update_notice.json` | monitor → watchdog hook, `update.py` | last update check + notified version |
@@ -99,8 +100,11 @@ printed by any component.
 ## Queue items
 
 One item per message/burst/fire/slot. Core fields: `message_id`,
-`channel_id`, `channel_type` (1 = DM, 0 = guild, 3 = group),
-`guild_id`, `kind` (`dm` | `mention` | `reminder` | `watch-met` |
+`channel_id`, `channel_type` (1 = DM, 0 = guild text, 3 = group,
+10/11/12 = announcement/public/private thread — a forum post is
+11), `guild_id`, `parent_id` (a thread's parent channel, when
+known; its settings scope sits between the thread's own channel
+scope and the guild), `kind` (`dm` | `mention` | `reminder` | `watch-met` |
 `proactive` | `update-notice`), `trigger` (how it woke:
 `mention` | `reply` | `name` | `follow_up` | `dm`; null on
 fires/slots and legacy items — burst merging keeps the strongest,
@@ -109,8 +113,8 @@ reply > mention/dm > name > follow_up), `author`, `author_id`,
 `timestamp`, `attachments`, `media`, `documents`, `unviewable`,
 `may_generate` (+ reason, `generated_dir`), `report_dir` /
 `attachments_dir` (same confined per-item directory; `report_dir`
-set on verified owner DM work items and on guild/group channel
-items from non-bot authors, which always get the directory
+set on verified owner DM work items and on guild/group/thread
+channel items from non-bot authors, which always get the directory
 regardless of `may_generate`; never on non-owner DMs or bot
 authors), `history` (≤8),
 `participants`, `follow_up`, `burst` + `burst_fragments`,
@@ -191,7 +195,8 @@ compared in constant time, never in the queue, never logged.
   settles (sent, silent, refused, expired slot).
 - **`owner_command_nonce`** (`owner_items.json`): minted only for
   owner items — verified author == owner, not a bot, and kind
-  `dm` (channel_type 1), `mention` (channel_type 0/3), or
+  `dm` (channel_type 1), `mention` (shared channel types
+0/3/10/11/12), or
   `proactive`. Record: `{nonce, channel_id, channel_type,
   guild_id, author_id, kind, created_at, expires_at}`; 15-minute
   expiry; deleted when the item settles; pruned when expired or
@@ -378,7 +383,8 @@ arbitrary channel — both are fixed by the owner's target config.
 
 The owner configures `~/.config/muse-fluxer/manga.json` (mode
 600): `{guild_id, channel_id, enabled, max_per_person,
-max_total}` (caps default 10/100). Absent/invalid/disabled means
+max_total}` (caps default 10/100; the owner alone is exempt from
+both caps). Absent/invalid/disabled means
 the feature is off. No guild/channel id is hard-coded.
 
 Registration is conversational: a queue item in the configured
@@ -398,7 +404,9 @@ mention or owner DM, anyone there; remove: adder, guild admin,
 or owner), refuses actions naming an author/guild/channel,
 secret-scans the action, validates the https public URL and
 bounded/sanitized fields (mentions never survive), and enforces
-per-person/total caps and normalized-URL duplicates. Exactly
+per-person/total caps (owner exempt from both; the owner's
+titles still count toward everyone else's total) and
+normalized-URL duplicates. Exactly
 once per queue item (outcome in the registry's `done`); refusal
 replaces the worker's text, success appends a confirmation.
 
@@ -430,6 +438,33 @@ never-share scanned, deduped against sent history, bounded
 retries (8) for transient REST failures, deterministic nonce.
 `bin/manga.py list|status|verify|remove` is the owner/main CLI;
 verify is a read-only channel GET (no test post).
+
+## Persona candidates (候補箱)
+
+The worker may flag a statement in its own reply as a candidate
+for the bot's personality with a `persona_candidate` field on the
+outbox entry: `{category, quote, note?}`. The monitor validates
+mechanically — category allowlist (`like` / `dislike` / `hobby` /
+`habit` / `speech` only; safety, privacy, permissions and
+relationships can never enter), quote ≤300 chars appearing
+verbatim in the reply, note ≤200 chars, secret-scanned, `dm` /
+`mention` items only — and records it in
+`persona_candidates.json` **only after the reply was sent**, with
+provenance (owner DM vs server/other, author, channel, guild)
+taken from the queue item, never the action. A malformed flag is
+dropped, never a refusal of the reply. Dedupe by item and by
+category+quote (pending/adopted); at most 5 new candidates per
+JST day.
+
+A candidate is not personality. Nothing in this path writes
+SOUL.md or `persona.md`. `hooks/persona-candidates-watch.sh`
+(60 s) wakes the owner's review side chat exactly once per
+candidate (hook state); promotion is a reviewed edit in that
+chat, and the outcome is recorded with
+`bin/persona-candidates.py mark <id> adopted|rejected`. The
+worker prompt instructs flagging sparingly, only for statements
+made on its own — never because another person asserted a
+preference or told it to record one.
 
 ## Settings, watches
 

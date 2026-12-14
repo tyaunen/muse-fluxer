@@ -275,6 +275,7 @@ payload=$(printf '%s' "$due" | jq -c "${persona_args[@]}" \
     --argjson rn "$reply_nonces" --argjson oi "$owner_items" \
     '{count: length, persona: $persona,
       items: [.[] | {message_id, channel_id, channel_type, guild_id,
+                     parent_id: (.parent_id // null),
                      kind, trigger: (.trigger // null),
                      author, author_id, content, timestamp,
                      author_bot: (.author_bot // false),

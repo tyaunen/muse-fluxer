@@ -171,6 +171,20 @@ class StoreTest(SettingsBase):
         self.assertEqual(eff["who.bots"], "ignore")
         self.assertFalse(eff["proactive.enabled"])
 
+    def test_parent_channel_scope_inherited_by_thread(self):
+        # channel (thread) > parent channel (forum/text) > guild.
+        self.set_setting("guild:3000", "follow_up_seconds", 60)
+        self.set_setting("channel:1500", "follow_up_seconds", 30)
+        eff = fsettings.effective(
+            self.store(), guild_id="3000", channel_id="2000",
+            parent_channel_id="1500")
+        self.assertEqual(eff["follow_up_seconds"], 30)
+        self.set_setting("channel:2000", "follow_up_seconds", 5)
+        eff = fsettings.effective(
+            self.store(), guild_id="3000", channel_id="2000",
+            parent_channel_id="1500")
+        self.assertEqual(eff["follow_up_seconds"], 5)
+
     def test_validation_refusals(self):
         store = fsettings.empty_store()
         for change in (

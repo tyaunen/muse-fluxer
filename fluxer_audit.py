@@ -69,6 +69,10 @@ HASH_GLOBS = [
     ("home", "workspace/cron.d/weekly/*.md", "critical"),
     ("home", "workspace/cron.d/monthly/*.md", "critical"),
     ("home", "workspace/cron.d/yearly/*.md", "critical"),
+    # Goal-owned cron definitions live under the goal workspace;
+    # without this, moving a job to a goal looks like a deletion
+    # and its definition leaves audit coverage entirely.
+    ("home", "workspace/goals/*/crons/*/*.md", "critical"),
     # Identity and memory: legitimate edits happen, so these are
     # notices to review, not proof of tampering.
     ("home", "SOUL.md", "notice"),

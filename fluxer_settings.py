@@ -331,15 +331,21 @@ def save_store(store):
         raise
 
 
-def effective(store, guild_id=None, channel_id=None):
-    """Resolved settings for a place: channel > guild > global >
-    defaults. Returns every key. Invalid stored values are skipped
-    (fall through to the wider scope)."""
+def effective(store, guild_id=None, channel_id=None,
+              parent_channel_id=None):
+    """Resolved settings for a place: channel > parent channel (a
+    thread / forum post inherits its parent channel's scope) >
+    guild > global > defaults. Returns every key. Invalid stored
+    values are skipped (fall through to the wider scope)."""
     scopes = (store or {}).get("scopes") or {}
     layers = []
     if channel_id:
         layers.append(("channel",
                        scopes.get("channel:%s" % channel_id) or {}))
+    if parent_channel_id and str(parent_channel_id) != str(channel_id):
+        layers.append(
+            ("channel",
+             scopes.get("channel:%s" % parent_channel_id) or {}))
     if guild_id:
         layers.append(("guild",
                        scopes.get("guild:%s" % guild_id) or {}))

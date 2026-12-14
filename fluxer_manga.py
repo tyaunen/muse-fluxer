@@ -438,6 +438,7 @@ def card(store, config):
         "active_count": len(items),
         "max_per_person": config["max_per_person"],
         "max_total": config["max_total"],
+        "owner_cap_exempt": True,
     }
 
 
@@ -495,16 +496,20 @@ def validate_add(raw, now):
     return fields, None
 
 
-def apply_add(store, config, fields, author_id, author_name, now):
+def apply_add(store, config, fields, author_id, author_name, now,
+              cap_exempt=False):
     """Register one title. Caps and duplicate checks are against
-    active titles. Returns (record, None) | (None, reason)."""
+    active titles. The owner (cap_exempt, verified by the caller
+    from the queue item) is exempt from both the per-person and
+    the total cap; everyone else's total still counts the owner's
+    titles. Returns (record, None) | (None, reason)."""
     active = active_items(store)
-    if len(active) >= config["max_total"]:
+    if not cap_exempt and len(active) >= config["max_total"]:
         return None, ("登録できる作品数の上限（%d件）に"
                       "達しています" % config["max_total"])
     mine = sum(1 for r in active
                if r["added_by_id"] == str(author_id))
-    if mine >= config["max_per_person"]:
+    if not cap_exempt and mine >= config["max_per_person"]:
         return None, ("1人で登録できる上限（%d件）に"
                       "達しています" % config["max_per_person"])
     url_key = normalize_url(fields["url"])

@@ -34,3 +34,5 @@ audit_baseline.json
 audit_state.json
 audit.log
 audit_backups/
+persona_candidates.json
+.seen-persona-candidates-watch

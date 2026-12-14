@@ -53,6 +53,16 @@ What works:
   standalone word — compounds don't count; `wake.name`, default
   on, toggles the feature). Set `wake.names` to your assistant's
   name and variants, e.g. `["yuki", "ユキ", "ゆき"]`.
+  Threads and forum posts (channel types 10/11/12; every forum
+  post is a public thread) work the same for a user mention, a
+  role mention, a reply to the bot, and the follow-up window —
+  the monitor joins the thread when one of those wakes it
+  (`PUT /channels/{id}/thread-members/@me`) so the conversation
+  keeps reaching it — but a name call alone never wakes in a
+  thread: entering a thread/forum post takes a mention. A thread
+  inherits its parent channel's settings scope (thread channel >
+  parent channel > guild > global), and offline backfill also
+  scans the guild's active threads.
   Other bots are ignored unless
   `who.bots` is `when-addressed` (name calls never wake for bots);
   system messages are always ignored.
@@ -66,7 +76,10 @@ What works:
   and the recent participants, addressable as `<@id>`.
 - Follow-up window: for ~120s after the bot answers someone in a
   channel, that author's messages there queue without a mention
-  (`follow_up: true`); the worker may close them silently.
+  (`follow_up: true`). The worker answers only when the content is
+  specifically tied to its immediately preceding exchange with that
+  author; timing alone is not enough, and ambiguous or new-topic
+  messages are closed silently.
 - Burst coalescing: rapid fragments from one author merge into one
   queue item after a ~3s quiet wait (capped), `content` joined
   oldest-first, fragments listed in `burst_fragments`.
@@ -237,7 +250,8 @@ What works:
 - Web-manga updates: owner-configured
   `~/.config/muse-fluxer/manga.json` (mode 600) fixes one guild,
   one notification channel, and caps (default 10 titles per
-  person, 100 total). Anyone in that guild (or the owner in DM)
+  person, 100 total; the owner alone is exempt from both caps).
+  Anyone in that guild (or the owner in DM)
   can mention the bot with a manga URL; the worker judges it on
   public pages only (no login/tickets/purchases) and registers
   the newest **free** episode (無料最新話) through a
@@ -275,6 +289,21 @@ What works:
   does it. This is detection for the residual risk that a worker
   follows an injection into its shell; it does not sandbox it.
 
+- Persona candidates (候補箱): the worker may flag a statement in
+  its own reply as a candidate for the bot's personality
+  (`persona_candidate: {category, quote, note?}`; categories
+  like/dislike/hobby/habit/speech only — safety, privacy,
+  permissions and relationships can never enter). The monitor
+  validates it mechanically (quote verbatim in the sent reply,
+  secret-scanned, at most 5 new per day, deduped) and records it
+  in `persona_candidates.json` (mode 600) with provenance from
+  the queue item, only after the reply was sent. A candidate is
+  not personality: nothing in this path writes SOUL.md or
+  `persona.md`. `hooks/persona-candidates-watch.sh` (60 s) wakes
+  the owner's review side chat exactly once per candidate;
+  promotion is a reviewed edit there, recorded with
+  `bin/persona-candidates.py mark <id> adopted|rejected`.
+
 Not ported from muse-discord: owner-command channel-name
 resolution (fluxer-api targets are ids the owner/worker resolved,
 bound by nonce + wake-alone + prompt rule). (Fluxer has no slash
@@ -307,6 +336,7 @@ invite link, register the wake hook, start `./watchdog.sh`.
 | `hooks/mention-watch.sh` | Muse wake hook (reply worker) |
 | `hooks/watch-due.sh` | Muse wake hook (web watch checker) |
 | `hooks/manga-due.sh` | Muse wake hook (manga update checker) |
+| `hooks/persona-candidates-watch.sh` | Muse wake hook (persona-candidate review) |
 | `hooks/audit-hook.sh` | Muse alert hook (integrity audit, MAIN chat) |
 | `hooks/main-relay-watch.sh` | Muse wake hook (main-chat relay) |
 | `hooks/watchdog-hook.sh` | Muse alert hook (monitor health, MAIN chat) |
@@ -330,6 +360,8 @@ invite link, register the wake hook, start `./watchdog.sh`.
 | `bin/manga.py` | Manga list/status/verify/remove CLI |
 | `bin/manga-report.py` | Checker-side manga check report |
 | `manga-checker-prompt.md` | Manga checker instructions |
+| `fluxer_persona_candidates.py` | Persona-candidate validation/store |
+| `bin/persona-candidates.py` | Persona-candidate list/mark CLI |
 | `fluxer_audit.py` | Integrity audit (hash baseline, log scan) |
 | `bin/audit.py` | Audit baseline/check/status CLI |
 | `bin/settings.py` | Settings CLI (show/set/unset/validate/history/undo) |
@@ -343,7 +375,8 @@ invite link, register the wake hook, start `./watchdog.sh`.
 Runtime state (queue, outbox, nonces, owner_items, proactive,
 main_relay, telemetry, update_notice, update_request, state,
 watches, watch_due, watch_results, reaction_roles,
-announcement_outbox, manga_watches, manga_due, audit_baseline,
+announcement_outbox, manga_watches, manga_due, persona_candidates,
+audit_baseline,
 audit_state, audit.log, audit_backups/, log, pid,
 downloaded `media/`, worker-made `generated/`) lives in the
 package dir; secrets and `settings.json` live in
