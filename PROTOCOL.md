@@ -102,9 +102,11 @@ printed by any component.
 One item per message/burst/fire/slot. Core fields: `message_id`,
 `channel_id`, `channel_type` (1 = DM, 0 = guild text, 3 = group,
 10/11/12 = announcement/public/private thread — a forum post is
-11), `guild_id`, `parent_id` (a thread's parent channel, when
-known; its settings scope sits between the thread's own channel
-scope and the guild), `kind` (`dm` | `mention` | `reminder` | `watch-met` |
+11), `guild_id`, `category_id` (the channel's parent category,
+when known; for a thread, its parent channel's category),
+`parent_id` (a thread's parent channel, when known; settings
+resolution is channel > parent channel > category > guild >
+global), `kind` (`dm` | `mention` | `reminder` | `watch-met` |
 `proactive` | `update-notice`), `trigger` (how it woke:
 `mention` | `reply` | `name` | `follow_up` | `dm`; null on
 fires/slots and legacy items — burst merging keeps the strongest,
@@ -468,8 +470,8 @@ preference or told it to record one.
 
 ## Settings, watches
 
-Settings: SETTINGS.md is the contract (scopes, keys, enforcement,
-authorization). `proactive.enabled` is global in effect (the tick
+Settings: SETTINGS.md is the contract (scopes — global / guild /
+category / channel — keys, enforcement, authorization). `proactive.enabled` is global in effect (the tick
 reads the global value; guild/channel values are stored but do not
 enable check-ins). `presence.status` is global-only.
 

@@ -61,7 +61,8 @@ What works:
   keeps reaching it — but a name call alone never wakes in a
   thread: entering a thread/forum post takes a mention. A thread
   inherits its parent channel's settings scope (thread channel >
-  parent channel > guild > global), and offline backfill also
+  parent channel > category > guild > global), and offline
+  backfill also
   scans the guild's active threads.
   Other bots are ignored unless
   `who.bots` is `when-addressed` (name calls never wake for bots);
@@ -149,8 +150,9 @@ What works:
   discovered from the instance (`/.well-known/fluxer`), so a
   self-hosted instance works by changing one config value.
 
-- Settings (Phase 4): scoped settings (global / guild / channel,
-  channel > guild > global > defaults) in
+- Settings (Phase 4): scoped settings (global / guild / category /
+  channel, channel > parent channel > category > guild > global >
+  defaults) in
   `~/.config/muse-fluxer/settings.json` (mode 600, atomic, flock),
   enforced by the monitor: quiet scopes (owner included — unquiet
   via DM), who.dm / who.bots / who.server, media gating,

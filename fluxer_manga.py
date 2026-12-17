@@ -91,6 +91,9 @@ def clean_config(raw):
         "enabled": raw.get("enabled") is True,
         "max_per_person": per_person,
         "max_total": total,
+        # Repeated-unknown notices to the channel; the owner can
+        # turn them off (the fallback re-check reports instead).
+        "failure_notify": raw.get("failure_notify") is not False,
     }
 
 
@@ -172,6 +175,20 @@ def valid_https_public_url(url):
     return not (ip.is_private or ip.is_loopback or ip.is_link_local
                 or ip.is_reserved or ip.is_multicast
                 or ip.is_unspecified)
+
+
+def valid_check_url(url, base_url):
+    """Owner-set alternate check URL (e.g. a series RSS feed):
+    public https on the same host as the registered page, so a
+    check_url can never point the checker at another site."""
+    if not valid_https_public_url(url):
+        return False
+    try:
+        return (urllib.parse.urlsplit(url).hostname or "").lower() \
+            == (urllib.parse.urlsplit(base_url).hostname
+                or "").lower()
+    except ValueError:
+        return False
 
 
 def normalize_url(url):
@@ -280,6 +297,8 @@ def clean_record(raw):
         "platform": optional_field(raw.get("platform"),
                                    MAX_PLATFORM) or "",
         "url": raw["url"].strip(),
+        "check_url": raw["check_url"].strip()
+        if valid_check_url(raw.get("check_url"), raw["url"]) else "",
         "url_key": normalize_url(raw["url"]),
         "added_by_id": str(raw.get("added_by_id") or ""),
         "added_by_name": optional_field(
@@ -522,6 +541,7 @@ def apply_add(store, config, fields, author_id, author_name, now,
         "title": fields["title"],
         "platform": fields["platform"],
         "url": fields["url"],
+        "check_url": "",
         "url_key": url_key,
         "added_by_id": str(author_id),
         "added_by_name": sanitize_field(author_name, 80) or "",
@@ -606,6 +626,7 @@ def due_entries(store, now):
             "title": rec["title"],
             "platform": rec["platform"],
             "url": rec["url"],
+            "check_url": rec.get("check_url") or None,
             "free_episode": rec["free_episode"],
             "free_episode_date": rec["free_episode_date"] or None,
             "latest_episode": rec["latest_episode"] or None,
@@ -657,7 +678,7 @@ def enqueue_notification(store, rec, kind, now, episode_label="",
     return entry
 
 
-def _unknown(store, rec, now, result="unknown"):
+def _unknown(store, rec, now, result="unknown", notify=True):
     """One inconclusive check: count it, retry tomorrow 08:00 JST,
     notify once after FAILURE_NOTIFY_AFTER in a row."""
     rec["check"] = None
@@ -665,7 +686,7 @@ def _unknown(store, rec, now, result="unknown"):
     rec["last_result"] = result
     rec["failure_count"] = int(rec.get("failure_count") or 0) + 1
     rec["next_check_at"] = next_morning_jst(now)
-    if rec["failure_count"] >= FAILURE_NOTIFY_AFTER \
+    if notify and rec["failure_count"] >= FAILURE_NOTIFY_AFTER \
             and not rec["failure_notified"]:
         rec["failure_notified"] = True
         enqueue_notification(
@@ -674,14 +695,14 @@ def _unknown(store, rec, now, result="unknown"):
                    % rec["failure_count"])
 
 
-def expire_checks(store, now):
+def expire_checks(store, now, notify=True):
     """Checks nobody reported on before their nonce expired count
     as unknown (same backoff/notification rule)."""
     expired = 0
     for rec in active_items(store):
         check = rec.get("check")
         if check and check["expires_at"] <= now:
-            _unknown(store, rec, now, result="expired")
+            _unknown(store, rec, now, result="expired", notify=notify)
             expired += 1
     return expired
 
@@ -694,7 +715,8 @@ def _succeeded(rec, now, result):
     rec["failure_notified"] = False
 
 
-def apply_report(store, manga_id, nonce, outcome, fields, now):
+def apply_report(store, manga_id, nonce, outcome, fields, now,
+                 notify=True):
     """Apply one checker report. Validates the live check nonce
     (constant-time), the outcome and its fields; updates the
     registry and enqueues any notification. Returns (ok, message).
@@ -709,10 +731,43 @@ def apply_report(store, manga_id, nonce, outcome, fields, now):
                 check["nonce"].encode(), nonce.encode()) \
             or check["expires_at"] <= now:
         return False, "check is not live (expired or wrong nonce)"
+    return _apply_outcome(store, rec, outcome, fields, now,
+                          notify=notify)
+
+
+def apply_owner_report(store, manga_id, outcome, fields, now):
+    """Owner/main-chat report without a check nonce: the fallback
+    re-check (real browser, RSS, another official route) records
+    its result here so failure_count resets and an update still
+    enqueues the usual structured notification. `unknown` is not
+    accepted: an inconclusive fallback changes nothing."""
+    rec = store["items"].get(str(manga_id or ""))
+    if rec is None or rec["status"] != "active":
+        return False, "unknown or finished title"
+    if outcome == "unknown":
+        return False, "owner report needs a conclusive outcome"
+    return _apply_outcome(store, rec, outcome, fields, now)
+
+
+def apply_set_check_url(store, manga_id, check_url):
+    """Owner-set alternate check URL (same-host https only, e.g.
+    a series RSS feed). Empty string clears it."""
+    rec = store["items"].get(str(manga_id or ""))
+    if rec is None or rec["status"] != "active":
+        return None, "unknown or finished title"
+    if check_url and not valid_check_url(check_url, rec["url"]):
+        return None, ("check_url must be a public https URL on "
+                      "the same host as the registered page")
+    rec["check_url"] = check_url.strip() if check_url else ""
+    return rec, None
+
+
+def _apply_outcome(store, rec, outcome, fields, now,
+                   notify=True):
     fields = fields if isinstance(fields, dict) else {}
 
     if outcome == "unknown":
-        _unknown(store, rec, now)
+        _unknown(store, rec, now, notify=notify)
         return True, "recorded unknown for %s" % rec["id"]
 
     if outcome in ("updated", "no-update"):

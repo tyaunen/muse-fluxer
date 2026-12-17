@@ -31,6 +31,10 @@ import time
 PKG_DIR = os.environ.get(
     "MUSE_FLUXER_DIR",
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+CONFIG_PATH = os.path.join(
+    os.environ.get("MUSE_FLUXER_CONFIG_DIR",
+                   os.path.expanduser("~/.config/muse-fluxer")),
+    "manga.json")
 STORE_PATH = os.path.join(PKG_DIR, "manga_watches.json")
 DUE_PATH = os.path.join(PKG_DIR, "manga_due.json")
 LOCK_PATH = os.path.join(PKG_DIR, "reply.lock")
@@ -101,8 +105,10 @@ def main(argv=None):
     with open(LOCK_PATH, "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         store = fmanga.clean_store(load_json(STORE_PATH, {}))
+        config = fmanga.clean_config(load_json(CONFIG_PATH, {}))
         ok, message = fmanga.apply_report(
-            store, args.id, args.nonce, args.outcome, fields, now)
+            store, args.id, args.nonce, args.outcome, fields, now,
+            notify=(config or {}).get("failure_notify", True))
         if not ok:
             print("error: %s; nothing reported" % message,
                   file=sys.stderr)

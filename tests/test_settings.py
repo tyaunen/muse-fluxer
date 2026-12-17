@@ -36,6 +36,12 @@ PATH_NAMES = ("QUEUE_PATH", "OUTBOX_PATH", "NONCES_PATH", "STATE_PATH",
 class FakeAPI:
     def __init__(self):
         self.sent = []
+        self.guild_channels = []
+        self.guild_channel_calls = 0
+
+    def list_guild_channels(self, guild_id):
+        self.guild_channel_calls += 1
+        return 200, list(self.guild_channels)
 
     def create_dm(self, recipient_id):
         return 201, {"id": "dm-" + str(recipient_id), "type": 1}
@@ -185,6 +191,36 @@ class StoreTest(SettingsBase):
             parent_channel_id="1500")
         self.assertEqual(eff["follow_up_seconds"], 5)
 
+    def test_resolution_category_between_parent_and_guild(self):
+        # channel > parent channel > category > guild > global.
+        self.set_setting("global", "follow_up_seconds", 300)
+        self.set_setting("guild:3000", "follow_up_seconds", 60)
+        self.set_setting("category:4000", "follow_up_seconds", 30)
+        eff = fsettings.effective(
+            self.store(), guild_id="3000", channel_id="2000",
+            category_id="4000")
+        self.assertEqual(eff["follow_up_seconds"], 30)
+        self.set_setting("channel:1500", "follow_up_seconds", 15)
+        eff = fsettings.effective(
+            self.store(), guild_id="3000", channel_id="2000",
+            parent_channel_id="1500", category_id="4000")
+        self.assertEqual(eff["follow_up_seconds"], 15)
+        self.set_setting("channel:2000", "follow_up_seconds", 5)
+        eff = fsettings.effective(
+            self.store(), guild_id="3000", channel_id="2000",
+            parent_channel_id="1500", category_id="4000")
+        self.assertEqual(eff["follow_up_seconds"], 5)
+        # Unknown category: falls through to guild, as before.
+        eff = fsettings.effective(
+            self.store(), guild_id="3000", channel_id="9999")
+        self.assertEqual(eff["follow_up_seconds"], 60)
+        # Global-only keys stay global-only at category scope.
+        lines, error = fsettings.apply_changes(
+            self.store(),
+            [{"scope": "category:4000", "key": "who.dm",
+              "value": "anyone"}], by="test")
+        self.assertIsNotNone(error)
+
     def test_validation_refusals(self):
         store = fsettings.empty_store()
         for change in (
@@ -311,6 +347,140 @@ class ClassifyEnforcementTest(SettingsBase):
             msg(channel_type=1, guild_id=None,
                 author={"id": "555", "username": "b", "bot": True}),
             BOT, OWNER, settings=self.eff()))
+
+
+class CategoryScopeTest(SettingsBase):
+    def note_category(self):
+        # Guild ready object carrying a channels array: channel
+        # 2000 (and forum 1500) sit in category 4000.
+        self.mon.note_guild({
+            "id": "3000",
+            "properties": {"owner_id": "999"},
+            "roles": [{"id": "3000", "permissions": "0"}],
+            "channels": [
+                {"id": "4000", "type": 4, "parent_id": None},
+                {"id": "2000", "type": 0, "parent_id": "4000"},
+                {"id": "1500", "type": 15, "parent_id": "4000"},
+                {"id": "2001", "type": 0, "parent_id": None}]})
+
+    def test_category_quiet_queues_nothing(self):
+        self.note_category()
+        self.set_setting("category:4000", "quiet", True)
+        self.assertEqual(self.mon.handle_message(msg(), now=NOW),
+                         "ignored")
+        self.assertEqual(
+            self.mon.handle_message(msg(
+                id="1001",
+                author={"id": OWNER, "username": "o"}), now=NOW),
+            "ignored")
+        self.assertEqual(self.queue(), [])
+        # A channel outside the category still wakes.
+        self.assertEqual(self.mon.handle_message(
+            msg(id="1002", channel_id="2001"), now=NOW), "new")
+        # Channel scope can un-quiet one channel in the category.
+        self.set_setting("channel:2000", "quiet", False)
+        self.assertEqual(self.mon.handle_message(
+            msg(id="1003"), now=NOW), "new")
+
+    def test_quiet_category_never_matches_keyword_watches(self):
+        self.note_category()
+        store = {"v": 1, "pending_fires": [], "done": {},
+                 "items": {"w1": {
+                     "id": "w1", "kind": "fluxer_watch",
+                     "status": "active", "author_id": OWNER,
+                     "created_at": NOW - 10, "keywords": ["pizza"],
+                     "scope": {"type": "guild",
+                               "channel_id": None,
+                               "guild_id": "3000"},
+                     "once": False, "until_at": None,
+                     "origin": {}}}}
+        with open(monitor.WATCHES_PATH, "w") as f:
+            json.dump(store, f)
+        self.mon = self.new_monitor()
+        self.note_category()
+        self.set_setting("category:4000", "quiet", True)
+        self.mon.handle_message(msg(content="pizza time",
+                                    mentions=[]), now=NOW)
+        self.assertEqual(monitor.load_watches()["pending_fires"],
+                         [])
+        # Outside the quiet category the same watch still fires.
+        self.mon.handle_message(msg(id="1001",
+                                    channel_id="2001",
+                                    content="pizza time",
+                                    mentions=[]), now=NOW)
+        fires = monitor.load_watches()["pending_fires"]
+        self.assertEqual(len(fires), 1)
+
+    def test_quiet_era_history_never_enters_context(self):
+        self.note_category()
+        self.mon.handle_message(msg(content="before",
+                                    mentions=[]), now=NOW)
+        self.assertEqual(len(self.mon.history_cache
+                             .history_before("2000")), 1)
+        self.set_setting("category:4000", "quiet", True)
+        self.mon.handle_message(msg(id="1001", content="secret",
+                                    mentions=[]), now=NOW)
+        self.mon.handle_message(msg(id="1002", content="secret2",
+                                    mentions=[]), now=NOW)
+        # Nothing cached, pre-quiet cache purged, boundary kept.
+        self.assertEqual(self.mon.history_cache
+                         .history_before("2000"), [])
+        self.assertEqual(self.mon._quiet_cutoff["2000"], "1002")
+        # Persisted boundary lags within the 30s throttle window;
+        # the in-memory boundary above is exact.
+        state = monitor.read_json(monitor.STATE_PATH, {})
+        self.assertEqual(state["quiet_history_cutoff"]["2000"],
+                         "1001")
+        # After unquieting, REST top-up stops at the boundary.
+        self.set_setting("channel:2000", "quiet", False)
+        self.mon.api.fetch_history = lambda cid, before, limit=8: [
+            msg(id="1001", content="secret", mentions=[]),
+            msg(id="1002", content="secret2", mentions=[]),
+            msg(id="1005", content="after", mentions=[])]
+        item = self.item(mid="1010")
+        self.mon._attach_history(item)
+        self.assertEqual([e["id"] for e in item["history"]],
+                         ["1005"])
+
+    def test_thread_inherits_parent_category_quiet(self):
+        self.note_category()
+        self.mon.note_thread(
+            {"id": "2100", "type": 11, "parent_id": "1500"})
+        self.set_setting("category:4000", "quiet", True)
+        self.assertEqual(self.mon.handle_message(msg(
+            channel_id="2100", channel_type=11), now=NOW),
+            "ignored")
+
+    def test_category_learned_from_rest_listing(self):
+        # No ready-object channels: with a category scope set, the
+        # first message settles the map via one REST listing.
+        self.mon.api.guild_channels = [
+            {"id": "4000", "type": 4, "parent_id": None},
+            {"id": "2000", "type": 0, "parent_id": "4000"}]
+        self.set_setting("category:4000", "quiet", True)
+        self.assertEqual(self.mon.handle_message(msg(), now=NOW),
+                         "ignored")
+        self.assertEqual(self.mon.api.guild_channel_calls, 1)
+        self.assertEqual(self.mon.channel_category("2000"), "4000")
+
+    def test_channel_events_move_and_delete(self):
+        self.note_category()
+        self.assertEqual(self.mon.channel_category("2000"), "4000")
+        self.mon.note_channel(
+            {"id": "2000", "type": 0, "parent_id": "4001",
+             "guild_id": "3000"})
+        self.assertEqual(self.mon.channel_category("2000"), "4001")
+        self.mon.note_channel(
+            {"id": "2000", "type": 0}, deleted=True)
+        self.assertIsNone(self.mon.channel_category("2000"))
+
+    def test_settings_card_carries_category(self):
+        self.note_category()
+        item = self.item()
+        self.assertTrue(self.mon.enqueue(item))
+        queued = self.queue()[0]
+        self.assertEqual(queued["category_id"], "4000")
+        self.assertEqual(queued["settings"]["category_id"], "4000")
 
 
 class CommandTest(SettingsBase):
@@ -727,6 +897,17 @@ class CliTest(SettingsBase):
         r = self.run_cli("set", "global", "follow_up_seconds", "45")
         self.assertEqual(r.returncode, 0, r.stderr)
         r = self.run_cli("unset", "global", "follow_up_seconds")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.store()["scopes"], {})
+
+    def test_cli_category_scope(self):
+        r = self.run_cli("set", "category:4000", "quiet", "on")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("category:4000 quiet", r.stdout)
+        r = self.run_cli("show", "--guild", "3000",
+                         "--category", "4000", "--channel", "2000")
+        self.assertIn("quiet: on", r.stdout)
+        r = self.run_cli("unset", "category:4000", "quiet")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.store()["scopes"], {})
 

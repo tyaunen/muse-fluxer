@@ -8,6 +8,21 @@
                             bot token and confirm it belongs to
                             the configured guild (no test post)
   manga.py remove <id>      owner/main-chat removal
+  manga.py failed           active titles with failure_count > 0
+                            (JSON lines, for the fallback
+                            re-check)
+  manga.py owner-report     record a conclusive fallback
+                            re-check result without a nonce
+                            (same fields as manga-report.py,
+                            minus --nonce/unknown)
+  manga.py add              owner/main-chat registration with
+                            an already-judged baseline (same
+                            fields as the conversational add,
+                            plus optional --check-url)
+  manga.py set-check-url <id> <url>
+                            owner-set alternate check URL
+                            (same-host https, e.g. series RSS;
+                            empty string clears)
 
 Config lives in ~/.config/muse-fluxer/manga.json (mode 600):
 {"guild_id": ..., "channel_id": ..., "enabled": true,
@@ -85,13 +100,42 @@ def cmd_list(args):
         print("no manga titles registered")
         return 0
     for rec in records:
-        print("%s [%s] 『%s』%s free=%s next=%s by=%s %s" % (
+        print("%s [%s] 『%s』%s free=%s next=%s by=%s %s%s%s" % (
             rec["id"], rec["status"], rec["title"],
             " (%s)" % rec["platform"] if rec["platform"] else "",
             rec["free_episode"],
             fmanga.iso_jst(rec["next_check_at"]) or "-",
             rec["added_by_name"] or rec["added_by_id"],
-            rec["url"]))
+            rec["url"],
+            " check=%s" % rec["check_url"]
+            if rec.get("check_url") else "",
+            " failures=%d" % rec["failure_count"]
+            if rec["failure_count"] else ""))
+    return 0
+
+
+def cmd_failed(args):
+    store = load_store()
+    for rec in sorted(fmanga.active_items(store),
+                      key=lambda r: r["created_at"]):
+        if rec["failure_count"] > 0:
+            print(json.dumps({
+                "id": rec["id"], "title": rec["title"],
+                "platform": rec["platform"], "url": rec["url"],
+                "check_url": rec.get("check_url") or None,
+                "free_episode": rec["free_episode"],
+                "free_episode_date":
+                    rec["free_episode_date"] or None,
+                "latest_episode": rec["latest_episode"] or None,
+                "boundary_note": rec["boundary_note"] or None,
+                "cadence_kind": rec["cadence_kind"],
+                "cadence_basis": rec["cadence_basis"] or None,
+                "expiry_note": rec["expiry_note"] or None,
+                "failure_count": rec["failure_count"],
+                "last_result": rec["last_result"],
+                "next_check_at":
+                    fmanga.iso_jst(rec["next_check_at"]),
+            }, ensure_ascii=False))
     return 0
 
 
@@ -102,10 +146,10 @@ def cmd_status(args):
               "feature disabled" % CONFIG_PATH)
     else:
         print("guild %s channel %s enabled %s "
-              "max_per_person %d max_total %d" % (
+              "max_per_person %d max_total %d failure_notify %s" % (
                   config["guild_id"], config["channel_id"],
                   config["enabled"], config["max_per_person"],
-                  config["max_total"]))
+                  config["max_total"], config["failure_notify"]))
     store = load_store()
     counts = {}
     for rec in store["items"].values():
@@ -210,6 +254,94 @@ def cmd_remove(args):
     return 0
 
 
+def cmd_add(args):
+    raw = {
+        "action": "add", "title": args.title,
+        "platform": args.platform, "url": args.url,
+        "free_episode": args.free_episode,
+        "free_episode_date": args.free_episode_date,
+        "latest_episode": args.latest_episode,
+        "boundary_note": args.boundary_note,
+        "cadence_kind": args.cadence_kind,
+        "cadence_basis": args.cadence_basis,
+        "next_check_at": args.next_check_at,
+        "expiry_note": args.expiry_note,
+    }
+    now = time.time()
+    fields, reason = fmanga.validate_add(raw, now)
+    if fields is None:
+        print("error: %s" % reason, file=sys.stderr)
+        return 1
+    if args.check_url and not fmanga.valid_check_url(
+            args.check_url, fields["url"]):
+        print("error: check_url must be a public https URL on "
+              "the same host as the registered page",
+              file=sys.stderr)
+        return 1
+    with open(LOCK_PATH, "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        store = load_store()
+        rec, reason = fmanga.apply_add(
+            store, load_config() or {}, fields, args.added_by_id,
+            args.added_by_name, now, cap_exempt=True)
+        if rec is None:
+            print("error: %s" % reason, file=sys.stderr)
+            return 1
+        if args.check_url:
+            rec["check_url"] = args.check_url.strip()
+        write_atomic(STORE_PATH, fmanga.clean_store(store))
+        write_atomic(DUE_PATH, fmanga.due_entries(store, now))
+    print("added %s 『%s』 free=%s next=%s" % (
+        rec["id"], rec["title"], rec["free_episode"],
+        fmanga.iso_jst(rec["next_check_at"])))
+    return 0
+
+
+def cmd_owner_report(args):
+    fields = {
+        "free_episode": args.free_episode,
+        "free_episode_date": args.free_episode_date,
+        "latest_episode": args.latest_episode,
+        "boundary_note": args.boundary_note,
+        "cadence_kind": args.cadence_kind,
+        "cadence_basis": args.cadence_basis,
+        "expiry_note": args.expiry_note,
+        "next_check_at": args.next_check_at,
+        "reason": args.reason,
+    }
+    now = time.time()
+    with open(LOCK_PATH, "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        store = load_store()
+        ok, message = fmanga.apply_owner_report(
+            store, args.id, args.outcome, fields, now)
+        if not ok:
+            print("error: %s; nothing reported" % message,
+                  file=sys.stderr)
+            return 1
+        write_atomic(STORE_PATH, fmanga.clean_store(store))
+        write_atomic(DUE_PATH, fmanga.due_entries(store, now))
+    print(message)
+    return 0
+
+
+def cmd_set_check_url(args):
+    now = time.time()
+    with open(LOCK_PATH, "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        store = load_store()
+        rec, reason = fmanga.apply_set_check_url(
+            store, args.id, args.url)
+        if rec is None:
+            print("error: %s" % reason, file=sys.stderr)
+            return 1
+        write_atomic(STORE_PATH, fmanga.clean_store(store))
+        write_atomic(DUE_PATH, fmanga.due_entries(store, now))
+    print("check_url for %s 『%s』: %s" % (
+        rec["id"], rec["title"], rec["check_url"] or "(cleared)"))
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="muse-fluxer web-manga update watches.")
@@ -222,6 +354,44 @@ def main(argv=None):
     p_remove = sub.add_parser("remove")
     p_remove.add_argument("id")
     p_remove.set_defaults(fn=cmd_remove)
+    sub.add_parser("failed").set_defaults(fn=cmd_failed)
+    p_add = sub.add_parser("add")
+    p_add.add_argument("--title", required=True)
+    p_add.add_argument("--platform", default="")
+    p_add.add_argument("--url", required=True)
+    p_add.add_argument("--free-episode", required=True)
+    p_add.add_argument("--free-episode-date", default=None)
+    p_add.add_argument("--latest-episode", default="")
+    p_add.add_argument("--boundary-note", default="")
+    p_add.add_argument("--cadence-kind", required=True,
+                       choices=("regular", "irregular"))
+    p_add.add_argument("--cadence-basis", default="")
+    p_add.add_argument("--next-check-at", required=True)
+    p_add.add_argument("--expiry-note", default="")
+    p_add.add_argument("--check-url", default="")
+    p_add.add_argument("--added-by-id", default="")
+    p_add.add_argument("--added-by-name", default="owner")
+    p_add.set_defaults(fn=cmd_add)
+    p_owner = sub.add_parser("owner-report")
+    p_owner.add_argument("--id", required=True)
+    p_owner.add_argument(
+        "--outcome", required=True,
+        choices=("updated", "no-update", "completed", "excluded"))
+    p_owner.add_argument("--free-episode", default=None)
+    p_owner.add_argument("--free-episode-date", default=None)
+    p_owner.add_argument("--latest-episode", default=None)
+    p_owner.add_argument("--boundary-note", default=None)
+    p_owner.add_argument("--cadence-kind", default=None,
+                         choices=("regular", "irregular"))
+    p_owner.add_argument("--cadence-basis", default=None)
+    p_owner.add_argument("--expiry-note", default=None)
+    p_owner.add_argument("--next-check-at", default=None)
+    p_owner.add_argument("--reason", default=None)
+    p_owner.set_defaults(fn=cmd_owner_report)
+    p_check = sub.add_parser("set-check-url")
+    p_check.add_argument("id")
+    p_check.add_argument("url")
+    p_check.set_defaults(fn=cmd_set_check_url)
     args = parser.parse_args(argv)
     return args.fn(args)
 

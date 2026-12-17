@@ -7,18 +7,20 @@ SETTINGS.md). Never reads or prints the bot token. never_share
 phrases are shown as a count unless --show-never-share is passed
 explicitly (local terminal only).
 
-  settings.py show [--guild ID] [--channel ID] [--show-never-share]
+  settings.py show [--guild ID] [--category ID] [--channel ID]
+                  [--show-never-share]
   settings.py set <scope> <key> <value>
   settings.py unset <scope> <key>
   settings.py validate
   settings.py history [--show-never-share]
   settings.py undo
 
-Scopes: global | guild:<id> | channel:<id>. Values: enums as-is,
-booleans true/false (on/off, yes/no), integers, text for
+Scopes: global | guild:<id> | category:<id> | channel:<id> (every
+channel-settable key is also category-settable). Values: enums
+as-is, booleans true/false (on/off, yes/no), integers, text for
 reply.style/presence.status, comma-separated phrases (or a JSON
-list) for privacy.never_share. Resolution: channel > guild > global
-> defaults.
+list) for privacy.never_share. Resolution: channel > parent
+channel (threads) > category > guild > global > defaults.
 """
 import argparse
 import json
@@ -73,10 +75,13 @@ def describe(key, value, show_phrases=False):
 def cmd_show(args):
     store = fsettings.load_store()
     eff = fsettings.effective(store, guild_id=args.guild,
-                              channel_id=args.channel)
+                              channel_id=args.channel,
+                              category_id=args.category)
     where = []
     if args.guild:
         where.append("guild:%s" % args.guild)
+    if args.category:
+        where.append("category:%s" % args.category)
     if args.channel:
         where.append("channel:%s" % args.channel)
     print("Effective settings for %s (%s):" % (
@@ -183,6 +188,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     show = sub.add_parser("show")
     show.add_argument("--guild")
+    show.add_argument("--category")
     show.add_argument("--channel")
     show.add_argument("--show-never-share", action="store_true")
     show.set_defaults(func=cmd_show)

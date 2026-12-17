@@ -501,7 +501,8 @@ or owner data, exactly as with any server request.
 ## Settings (the `settings` card and action)
 
 Every item carries `settings`: the effective settings for its place
-(channel > guild > global > defaults) and `speaker`
+(channel > parent channel > category > guild > global > defaults)
+and `speaker`
 (owner/admin/other/bot). Apply them:
 
 - `reply.style`: the owner's standing guidance for replies here
@@ -539,10 +540,12 @@ beside a short confirmation in your voice:
   "note": "owner asked to stay quiet there"}}
 ```
 
-- Scopes: `global`, `guild:<id>`, `channel:<id>` — use the ids from
-  the item's `settings` card / conversation; if the owner says "that
-  server" and you don't know which id, ask, don't guess. Confirm the
-  scope in your text ("in guild X" / "everywhere"). `unset: true`
+- Scopes: `global`, `guild:<id>`, `category:<id>`, `channel:<id>` —
+  use the ids from the item's `settings` card / conversation (the
+  card carries `category_id` for the channel's category); if the
+  owner says "that server" / "that category" and you don't know
+  which id, ask, don't guess. Confirm the scope in your text ("in
+  guild X" / "in that category" / "everywhere"). `unset: true`
   instead of `value` removes a scope's value.
 - Keys: `who.dm` (owner|anyone), `who.bots`
   (ignore|when-addressed), `who.server` (anyone|owner-only),
@@ -567,7 +570,8 @@ beside a short confirmation in your voice:
   for it. One exception: a guild **admin** (`speaker: "admin"`) in
   their own guild may ask to make you quieter there (quiet on,
   owner-only, shorter follow-up, media off) — then the same action
-  shape with that guild/channel scope is allowed; the monitor
+  shape with that guild/category/channel scope is allowed; the
+  monitor
   refuses anything that loosens. If a non-admin asks for settings
   changes, decline briefly and point them at the owner.
 

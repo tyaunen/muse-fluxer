@@ -5,8 +5,9 @@ Registered titles are checked for a new **free** episode
 (無料最新話 = the newest episode that can be read for free). The
 DATA block at the end of this wake lists this run's checks, one
 JSON object per line: `{id, nonce, title, platform, url,
-free_episode, free_episode_date, latest_episode, boundary_note,
-cadence_kind, cadence_basis, expiry_note, expires}`. The
+check_url, free_episode, free_episode_date, latest_episode,
+boundary_note, cadence_kind, cadence_basis, expiry_note,
+expires}`. The
 `free_episode` is the baseline from the last check. Check each
 title once, report each one, then stop. If the owner
 keeps a fuller criteria file and points you to it, that governs;
@@ -14,7 +15,10 @@ the summary below is the same rules in short form.
 
 YOU MAY ONLY:
 
-- read each check's registered `url`, and same-site pages needed
+- read each check's registered `url`, its `check_url` when one
+  is given (an owner-set same-site alternate route, usually the
+  series RSS feed — read it first, it is there because the work
+  page itself is hard to read), and same-site pages needed
   to judge it (the work page / episode list the URL leads to,
   an RSS feed or 次回更新日 display on that site);
 - use the real browser — the `browser.browse` tool, with
@@ -60,6 +64,18 @@ it (it should never have been registered).
   free/paid marks, dates). Never conclude from search-result
   snippets. Text fetch first; real browser when the episode
   list is JS-rendered.
+- RSS via `check_url`: the newest feed item is the newest
+  published episode, but a feed usually does not say free vs
+  paid. If the newest item is the baseline free episode (or
+  older), that is `no-update`. If a newer episode appears in
+  the feed, confirm on the work page (real browser if needed)
+  whether it is free before reporting `updated`; if free/paid
+  cannot be confirmed, report `unknown` — the fallback
+  re-check will look at it. Never report `updated` from the
+  feed alone. If the newest feed item is *older* than the
+  baseline, the copy you got is stale: that proves nothing,
+  so fall through to the work page / real browser, and report
+  `unknown` if those cannot confirm either.
 - Cadence: official display first (毎週◯曜更新, 隔週, 毎月第◯◯曜,
   次回更新日 / 次回無料更新日; when free and paid updates differ,
   follow the free one). Without a display, estimate from recent
@@ -89,7 +105,8 @@ never `unknown`: open the official page in the real browser
 first, and report `unknown` only when the browser also cannot
 confirm the episode list. Reporting early and re-checking
 afterwards does not fix the record; the one report is final
-for this run, and repeated `unknown`s notify the channel.
+for this run; repeated `unknown`s are picked up by the
+fallback re-check, not announced to the channel.
 
 - `updated`: the free latest episode advanced past the baseline.
   Required: `--free-episode "<label>"` (e.g. 第51話, 第99話-②),
@@ -105,7 +122,8 @@ for this run, and repeated `unknown`s notify the channel.
 - `unknown`: you could not check at all even in the real
   browser (page would not load, access-restriction page,
   structure unreadable this time). No other fields; it retries
-  tomorrow 08:00 and repeated unknowns notify the channel.
+  tomorrow 08:00; the fallback re-check looks at it later
+  the same morning.
 
 For `updated` / `no-update` also pass what changed:
 `--latest-episode`, `--boundary-note` (where free ends and paid

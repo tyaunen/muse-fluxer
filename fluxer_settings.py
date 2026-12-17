@@ -7,8 +7,9 @@ mode 600, atomic replace, flock on settings.lock beside it. Override
 the location with MUSE_FLUXER_SETTINGS_PATH, or the config dir with
 MUSE_FLUXER_CONFIG_DIR (tests use both).
 
-Scopes: "global", "guild:<id>", "channel:<id>". Resolution for a
-place is channel > guild > global > built-in defaults. Unknown keys,
+Scopes: "global", "guild:<id>", "category:<id>", "channel:<id>".
+Resolution for a place is channel > parent channel (threads) >
+category > guild > global > built-in defaults. Unknown keys,
 unknown scopes, wrong types and out-of-range values are refused;
 nothing is ever silently coerced (the CLI parses its text input into
 real values first, then the same validation runs).
@@ -47,48 +48,49 @@ def settings_path():
 
 
 # key -> spec. scopes: which scope kinds may set it ("global",
-# "guild", "channel"). default: built-in value.
+# "guild", "category", "channel"). Every channel-settable key is
+# also category-settable. default: built-in value.
 KEY_SPECS = {
     "who.dm": {"kind": "enum", "values": ("owner", "anyone"),
                "default": "owner", "scopes": ("global",)},
     "who.bots": {"kind": "enum",
                  "values": ("ignore", "when-addressed"),
                  "default": "ignore",
-                 "scopes": ("global", "guild", "channel")},
+                 "scopes": ("global", "guild", "category", "channel")},
     "who.server": {"kind": "enum",
                    "values": ("anyone", "owner-only"),
                    "default": "anyone",
-                   "scopes": ("global", "guild", "channel")},
+                   "scopes": ("global", "guild", "category", "channel")},
     "media.enabled": {"kind": "bool", "default": True,
-                      "scopes": ("global", "guild", "channel")},
+                      "scopes": ("global", "guild", "category", "channel")},
     "media.who": {"kind": "enum", "values": ("owner", "anyone"),
                   "default": "owner",
-                  "scopes": ("global", "guild", "channel")},
+                  "scopes": ("global", "guild", "category", "channel")},
     "media.per_day": {"kind": "int", "min": 0, "max": 100,
                       "default": 20,
-                      "scopes": ("global", "guild", "channel")},
+                      "scopes": ("global", "guild", "category", "channel")},
     "follow_up_seconds": {"kind": "int", "min": 0, "max": 600,
                           "default": 120,
-                          "scopes": ("global", "guild", "channel")},
+                          "scopes": ("global", "guild", "category", "channel")},
     # Wake when someone calls the bot by name in a guild/group
     # channel, not only on @mention / reply. wake.names lists the
     # names that count (standalone word; see monitor.bot_name_called).
     "wake.name": {"kind": "bool", "default": True,
-                  "scopes": ("global", "guild", "channel")},
+                  "scopes": ("global", "guild", "category", "channel")},
     "wake.names": {"kind": "names", "default": ["muse"],
-                   "scopes": ("global", "guild", "channel")},
+                   "scopes": ("global", "guild", "category", "channel")},
     # Total characters across all parts of one reply.
     "reply.max_chars": {"kind": "int", "min": 50, "max": 8000,
                         "default": 8000,
-                        "scopes": ("global", "guild", "channel")},
+                        "scopes": ("global", "guild", "category", "channel")},
     "reply.style": {"kind": "str", "max_len": 500, "default": "",
-                    "scopes": ("global", "guild", "channel")},
+                    "scopes": ("global", "guild", "category", "channel")},
     "quiet": {"kind": "bool", "default": False,
-              "scopes": ("global", "guild", "channel")},
+              "scopes": ("global", "guild", "category", "channel")},
     "privacy.never_share": {"kind": "phrases", "default": [],
                             "scopes": ("global",)},
     "proactive.enabled": {"kind": "bool", "default": False,
-                          "scopes": ("global", "guild", "channel")},
+                          "scopes": ("global", "guild", "category", "channel")},
     "presence.status": {"kind": "str", "max_len": 128, "default": "",
                         "scopes": ("global",)},
     # Phase 6 ops keys (all global-only).
@@ -103,6 +105,7 @@ KEY_SPECS = {
 }
 
 _SCOPE_RE = re.compile(r"^(global|guild:[A-Za-z0-9_-]+|"
+                       r"category:[A-Za-z0-9_-]+|"
                        r"channel:[A-Za-z0-9_-]+)$")
 
 
@@ -111,6 +114,8 @@ def scope_kind(scope):
         return "global"
     if isinstance(scope, str) and scope.startswith("guild:"):
         return "guild"
+    if isinstance(scope, str) and scope.startswith("category:"):
+        return "category"
     if isinstance(scope, str) and scope.startswith("channel:"):
         return "channel"
     return None
@@ -217,8 +222,8 @@ def validate_change(change):
         return None, "a settings change must be an object"
     scope, key = change.get("scope"), change.get("key")
     if not valid_scope(scope):
-        return None, ("scope must be global, guild:<id> or "
-                      "channel:<id>")
+        return None, ("scope must be global, guild:<id>, "
+                      "category:<id> or channel:<id>")
     spec = KEY_SPECS.get(key)
     if spec is None:
         return None, "unknown setting %r" % (key,)
@@ -332,11 +337,13 @@ def save_store(store):
 
 
 def effective(store, guild_id=None, channel_id=None,
-              parent_channel_id=None):
+              parent_channel_id=None, category_id=None):
     """Resolved settings for a place: channel > parent channel (a
     thread / forum post inherits its parent channel's scope) >
-    guild > global > defaults. Returns every key. Invalid stored
-    values are skipped (fall through to the wider scope)."""
+    category (the channel's parent category; for a thread, its
+    parent channel's category) > guild > global > defaults.
+    Returns every key. Invalid stored values are skipped (fall
+    through to the wider scope)."""
     scopes = (store or {}).get("scopes") or {}
     layers = []
     if channel_id:
@@ -346,6 +353,10 @@ def effective(store, guild_id=None, channel_id=None,
         layers.append(
             ("channel",
              scopes.get("channel:%s" % parent_channel_id) or {}))
+    if category_id:
+        layers.append(
+            ("category",
+             scopes.get("category:%s" % category_id) or {}))
     if guild_id:
         layers.append(("guild",
                        scopes.get("guild:%s" % guild_id) or {}))
@@ -474,13 +485,16 @@ def describe_change(scope, key, before, after):
         after if after == "(unset)" else describe_value(key, after))
 
 
-def summary_text(eff, guild_id=None, channel_id=None, public=False):
+def summary_text(eff, guild_id=None, channel_id=None,
+                 category_id=None, public=False):
     """Deterministic settings summary. public=True is the brief,
     safe-for-anyone version (no style text, no never_share count,
     no who.dm)."""
     where = []
     if guild_id:
         where.append("guild:%s" % guild_id)
+    if category_id:
+        where.append("category:%s" % category_id)
     if channel_id:
         where.append("channel:%s" % channel_id)
     head = "Settings for %s" % (", ".join(where) if where else "global/DM")

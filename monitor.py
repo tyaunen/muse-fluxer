@@ -41,7 +41,8 @@ file. Non-owner DMs get no report directory.
 media/ and generated/ entries older than an hour are cleaned up.
 
 Settings (Phase 4): fluxer_settings.py holds scoped settings
-(global / guild:<id> / channel:<id>, channel > guild > global >
+(global / guild:<id> / category:<id> / channel:<id>, channel >
+parent channel > category > guild > global >
 defaults) in ~/.config/muse-fluxer/settings.json (mode 600, atomic,
 flock). The monitor enforces them deterministically: quiet scopes,
 who.dm / who.bots / who.server, media gating, follow_up_seconds,
@@ -894,6 +895,10 @@ class ChannelHistory:
             if bucket and bucket[-1]["id"] == entry["id"]:
                 return  # gateway redelivery
             bucket.append(entry)
+
+    def forget(self, channel_id):
+        with self._lock:
+            self._channels.pop(str(channel_id), None)
 
     def history_before(self, channel_id, before_id=None,
                        limit=HISTORY_LIMIT, exclude_ids=()):
@@ -3064,6 +3069,7 @@ def settings_card(eff, item, speaker):
     card["privacy.never_share_count"] = len(
         eff.get("privacy.never_share") or [])
     card["guild_id"] = item.get("guild_id")
+    card["category_id"] = item.get("category_id")
     card["parent_id"] = item.get("parent_id")
     card["channel_id"] = str(item.get("channel_id") or "")
     card["where"] = ("dm" if item.get("channel_type") == 1
@@ -3104,13 +3110,17 @@ def admin_quieter_error(changes, item, store):
     """None when every change only makes the bot quieter in the
     admin's own guild, else a refusal line. Allowed: quiet on,
     who.server owner-only, follow_up_seconds down (vs the effective
-    value at that scope), media.enabled off — at guild:<item guild>
-    or channel:<item channel> only. Unset is never quieter (it could
-    loosen), and nothing else is allowed."""
+    value at that scope), media.enabled off — at guild:<item guild>,
+    category:<item category> or channel:<item channel> only. Unset
+    is never quieter (it could loosen), and nothing else is
+    allowed."""
     guild_scope = "guild:%s" % item.get("guild_id")
+    category_scope = "category:%s" % item.get("category_id")
     channel_scope = "channel:%s" % item.get("channel_id")
+    allowed = (guild_scope, channel_scope) + (
+        (category_scope,) if item.get("category_id") else ())
     for change in changes:
-        if change["scope"] not in (guild_scope, channel_scope):
+        if change["scope"] not in allowed:
             return ("a server admin can only change settings for "
                     "this server/channel")
         if change.get("unset"):
@@ -3126,7 +3136,10 @@ def admin_quieter_error(changes, item, store):
             eff = fsettings.effective(
                 store, guild_id=item.get("guild_id"),
                 channel_id=item.get("channel_id")
-                if change["scope"] == channel_scope else None)
+                if change["scope"] == channel_scope else None,
+                category_id=item.get("category_id")
+                if change["scope"] in (channel_scope,
+                                       category_scope) else None)
             if value <= eff["follow_up_seconds"]:
                 continue
             return ("a server admin can only shorten the follow-up "
@@ -3344,6 +3357,19 @@ class Monitor:
         self.stop = threading.Event()
         self._send_retry_at = {}   # message_id -> earliest retry epoch
         self.history_cache = ChannelHistory()
+        # Quiet-scope history boundary: channel_id -> newest
+        # message id seen while quiet. History (cache or REST
+        # top-up) never crosses it, so quiet-era posts cannot
+        # enter a later item's context after unquieting. Persisted
+        # in state.json (throttled) so a restart keeps the line.
+        state = read_json(STATE_PATH, {})
+        cutoffs = state.get("quiet_history_cutoff") \
+            if isinstance(state, dict) else None
+        self._quiet_cutoff = {
+            str(k): str(v) for k, v in cutoffs.items()
+            if _snowflake_int(v) is not None} \
+            if isinstance(cutoffs, dict) else {}
+        self._quiet_cutoff_saved_at = 0.0
         self.follow_ups = FollowUpWindows()
         self.bursts = BurstCoalescer()
         self._typing_last = {}     # channel_id -> last typing epoch
@@ -3365,6 +3391,16 @@ class Monitor:
         self.thread_parents = {}
         self._joined_threads = set()
         self._thread_lock = threading.Lock()
+        # Channel -> category (settings scope): channel id ->
+        # (guild id, category id or None when known to have none).
+        # Learned from guild ready objects' channels arrays,
+        # CHANNEL_* events, backfill listings, or one REST listing
+        # per guild when the ready object carried no channels.
+        # Absent = unknown (category scope simply does not apply).
+        self.channel_categories = {}
+        self._channel_lock = threading.Lock()
+        self._channel_refresh_lock = threading.Lock()
+        self._channels_checked_at = {}  # guild id -> epoch
         # Presence (Phase 5): the live gateway socket/loop, and the
         # status text last published on it (None = nothing sent).
         self._gateway_ws = None
@@ -3446,11 +3482,16 @@ class Monitor:
         return store
 
     def effective_settings(self, guild_id=None, channel_id=None,
-                           parent_channel_id=None):
+                           parent_channel_id=None,
+                           category_id=None):
+        if category_id is None and channel_id:
+            category_id = self.channel_category(
+                channel_id, parent_channel_id=parent_channel_id)
         return fsettings.effective(
             self.settings_store(), guild_id=guild_id,
             channel_id=channel_id,
-            parent_channel_id=parent_channel_id)
+            parent_channel_id=parent_channel_id,
+            category_id=category_id)
 
     # -- threads / forum posts ---------------------------------------
     def note_thread(self, data, deleted=False):
@@ -3491,6 +3532,120 @@ class Monitor:
             with self._thread_lock:
                 return self.thread_parents.get(channel_id)
         return None
+
+    # -- channel categories (settings scope) -------------------------
+    def note_channel(self, data, deleted=False, guild_id=None):
+        """Record a guild channel object: its parent category, for
+        the category:<id> settings scope. Thread objects go to
+        note_thread instead (their parent_id is a channel, not a
+        category). A channel with no parent_id is recorded as
+        known-uncategorized, distinct from unknown."""
+        if not isinstance(data, dict) or not data.get("id"):
+            return
+        if data.get("type") in THREAD_CHANNEL_TYPES:
+            self.note_thread(data, deleted=deleted)
+            return
+        channel_id = str(data["id"])
+        with self._channel_lock:
+            if deleted:
+                self.channel_categories.pop(channel_id, None)
+                return
+            gid = str(data.get("guild_id") or guild_id or "") or None
+            category = str(data["parent_id"]) \
+                if data.get("parent_id") else None
+            self.channel_categories[channel_id] = (gid, category)
+            while len(self.channel_categories) > 2000:
+                self.channel_categories.pop(
+                    next(iter(self.channel_categories)))
+
+    def channel_category(self, channel_id, parent_channel_id=None):
+        """Category id for a channel (a thread resolves through its
+        parent channel), or None when uncategorized or unknown."""
+        target = str(parent_channel_id or channel_id or "")
+        if not target:
+            return None
+        with self._channel_lock:
+            entry = self.channel_categories.get(target)
+        return entry[1] if entry else None
+
+    def _channel_category_known(self, channel_id,
+                                parent_channel_id=None):
+        target = str(parent_channel_id or channel_id or "")
+        with self._channel_lock:
+            return target in self.channel_categories
+
+    def _refresh_channel_categories(self, guild_id, now=None):
+        """One REST channel listing for a guild whose ready object
+        carried no channels array. Serialized and throttled (a
+        failure, or a channel the listing omits, is not retried
+        for a minute); CHANNEL_* events keep it current after."""
+        guild_id = str(guild_id or "")
+        if not guild_id:
+            return False
+        now = time.time() if now is None else now
+        with self._channel_refresh_lock:
+            if now - (self._channels_checked_at.get(guild_id)
+                      or 0) < 60:
+                return False
+            self._channels_checked_at[guild_id] = now
+            try:
+                status, payload = self.api.list_guild_channels(
+                    guild_id)
+            except Exception:
+                status, payload = None, None
+            if status != 200 or not isinstance(payload, list):
+                log("guild %s: channel list for categories failed "
+                    "(%s); category scope may not apply there"
+                    % (guild_id, status))
+                return False
+            categorized = 0
+            for ch in payload:
+                if isinstance(ch, dict) and ch.get("id"):
+                    self.note_channel(ch, guild_id=guild_id)
+                    if ch.get("parent_id") and ch.get("type") \
+                            not in THREAD_CHANNEL_TYPES:
+                        categorized += 1
+            log("guild %s: channel categories from REST listing "
+                "(%d channel(s), %d in categories)"
+                % (guild_id, len(payload), categorized))
+            return True
+
+    def _start_channel_category_refresh(self, guild_ids):
+        """After READY / GUILD_CREATE without a channels array:
+        fill the category map on a thread, like bot roles."""
+        todo = [str(g) for g in guild_ids if g]
+        if not todo:
+            return
+
+        def run():
+            for guild_id in todo:
+                self._refresh_channel_categories(guild_id)
+
+        threading.Thread(target=run, name="channel-categories",
+                         daemon=True).start()
+
+    def _ensure_channel_category(self, guild_id, channel_id,
+                                 parent_channel_id=None):
+        """Category id for message handling. When a category scope
+        is actually configured and this channel's category is
+        still unknown, one throttled REST listing settles it
+        before settings resolve — otherwise the first messages
+        after a restart could slip past a category quiet. With no
+        category scope configured this never fetches."""
+        category = self.channel_category(
+            channel_id, parent_channel_id=parent_channel_id)
+        if category is not None or not guild_id \
+                or self._channel_category_known(
+                    channel_id,
+                    parent_channel_id=parent_channel_id):
+            return category
+        scopes = self.settings_store().get("scopes") or {}
+        if not any(scope.startswith("category:")
+                   for scope in scopes):
+            return None
+        self._refresh_channel_categories(guild_id)
+        return self.channel_category(
+            channel_id, parent_channel_id=parent_channel_id)
 
     def join_thread_async(self, channel_id):
         """Join a thread/forum post the bot was just woken in, on a
@@ -3578,6 +3733,20 @@ class Monitor:
         self.guilds[guild_id] = entry
         for thread in data.get("threads") or []:
             self.note_thread(thread)
+        channels = data.get("channels")
+        if isinstance(channels, list):
+            categorized = 0
+            for ch in channels:
+                if isinstance(ch, dict) and ch.get("id"):
+                    self.note_channel(ch, guild_id=guild_id)
+                    if ch.get("parent_id") and ch.get("type") \
+                            not in THREAD_CHANNEL_TYPES:
+                        categorized += 1
+            with self._channel_lock:
+                self._channels_checked_at[guild_id] = time.time()
+            log("guild %s: channel categories from ready object "
+                "(%d channel(s), %d in categories)"
+                % (guild_id, len(channels), categorized))
 
     def note_guild_member(self, data, removed=False):
         """GUILD_MEMBER_ADD/UPDATE (guild member object + guild_id)
@@ -4018,6 +4187,8 @@ class Monitor:
                 if reason:
                     self._ann_refuse(entry, reason)
                     continue
+                self._ensure_channel_category(
+                    target["guild_id"], target["channel_id"])
                 eff = self.effective_settings(
                     guild_id=target["guild_id"],
                     channel_id=target["channel_id"])
@@ -4333,6 +4504,8 @@ class Monitor:
                        for other in store["notifications"]):
                     self._manga_refuse(entry, "duplicate")
                     continue
+                self._ensure_channel_category(
+                    config["guild_id"], config["channel_id"])
                 eff = self.effective_settings(
                     guild_id=config["guild_id"],
                     channel_id=config["channel_id"])
@@ -4429,12 +4602,15 @@ class Monitor:
         if now - self._manga_last < MANGA_TICK_SECS:
             return
         self._manga_last = now
-        if self._manga_config() is None:
+        config = self._manga_config()
+        if config is None:
             return
         with FileLock():
             store = self._manga_load_store()
             before = json.dumps(store, sort_keys=True)
-            fmanga.expire_checks(store, now)
+            fmanga.expire_checks(
+                store, now,
+                notify=config.get("failure_notify", True))
             fmanga.issue_due_checks(store, now)
             if json.dumps(store, sort_keys=True) != before:
                 self._manga_save_store(store)
@@ -4624,10 +4800,15 @@ class Monitor:
             item.setdefault("main_relay", None)
             item.setdefault("proactive", None)
             item.setdefault("proactive_notice", None)
+            if not item.get("category_id"):
+                item["category_id"] = self.channel_category(
+                    item.get("channel_id"),
+                    parent_channel_id=item.get("parent_id"))
             eff = self.effective_settings(
                 guild_id=item.get("guild_id"),
                 channel_id=item.get("channel_id"),
-                parent_channel_id=item.get("parent_id"))
+                parent_channel_id=item.get("parent_id"),
+                category_id=item.get("category_id"))
             item["settings"] = settings_card(
                 eff, item, self.speaker_role(item))
             # Generation gate + single-use approval, recorded in
@@ -4774,22 +4955,6 @@ class Monitor:
         author = data.get("author") or {}
         author_id = str(author.get("id") or "")
         channel_id = str(data.get("channel_id") or "")
-        # History snapshot before observing, so the trigger itself
-        # never appears in its own history.
-        history = self.history_cache.history_before(
-            channel_id, data.get("id"))
-        self.history_cache.observe(data)
-        if (not author_id or author_id == self.bot_id
-                or data.get("type", 0) not in (0, 19)):
-            return "ignored"
-        # Plugins may only veto/filter here; True/None lets the
-        # normal rules (classify, watches, commands) decide.
-        try:
-            if not self.plugins.on_message(data, now=now):
-                return "plugin-veto"
-        except Exception as e:
-            log("plugin on_message pass failed (%s)"
-                % type(e).__name__)
         guild_id = str(data["guild_id"]) if data.get("guild_id") \
             else None
         # A thread / forum post inherits its parent channel's
@@ -4814,9 +4979,40 @@ class Monitor:
                                            fetch=could_wake)
             if parent_id:
                 data = dict(data, parent_id=parent_id)
+        category_id = None
+        if guild_id and data.get("channel_type") \
+                in GUILD_MESSAGE_CHANNEL_TYPES:
+            category_id = self._ensure_channel_category(
+                guild_id, channel_id, parent_channel_id=parent_id)
         eff = self.effective_settings(
             guild_id=guild_id, channel_id=channel_id,
-            parent_channel_id=parent_id)
+            parent_channel_id=parent_id, category_id=category_id)
+        # History snapshot before observing, so the trigger itself
+        # never appears in its own history. A quiet shared scope
+        # is never cached at all: the message only moves the
+        # channel's quiet boundary (and purges anything cached
+        # from before the scope went quiet), so quiet-era posts
+        # cannot surface as context after unquieting.
+        history = self.history_cache.history_before(
+            channel_id, data.get("id"))
+        if eff["quiet"] and data.get("channel_type") \
+                in SHARED_CHANNEL_TYPES:
+            self._note_quiet_message(channel_id, data.get("id"),
+                                     now)
+            history = []
+        else:
+            self.history_cache.observe(data)
+        if (not author_id or author_id == self.bot_id
+                or data.get("type", 0) not in (0, 19)):
+            return "ignored"
+        # Plugins may only veto/filter here; True/None lets the
+        # normal rules (classify, watches, commands) decide.
+        try:
+            if not self.plugins.on_message(data, now=now):
+                return "plugin-veto"
+        except Exception as e:
+            log("plugin on_message pass failed (%s)"
+                % type(e).__name__)
         # Role-mention wake needs the bot's own roles in this guild;
         # fetch them once (then gateway member updates keep them
         # current) only when a message actually mentions a role.
@@ -4841,10 +5037,14 @@ class Monitor:
             if item.get("channel_type") in THREAD_CHANNEL_TYPES:
                 self.join_thread_async(channel_id)
             return self.bursts.add_trigger(item, now)
-        if data.get("channel_type") in SHARED_CHANNEL_TYPES:
+        if data.get("channel_type") in SHARED_CHANNEL_TYPES \
+                and not eff["quiet"]:
             # Keyword watches inspect every guild/group message,
             # trigger or not (never the bot's or a bot's: checked
             # above; never the requester's own: checked inside).
+            # A quiet scope is never inspected at all: no match,
+            # no excerpt reaches the worker (owner decision
+            # 2026-12-17, NSFW channels).
             try:
                 self._match_fluxer_watches(data, now)
             except Exception as e:
@@ -4937,10 +5137,16 @@ class Monitor:
                     "Only the owner can change or undo settings.")
         elif is_owner:
             item["settings_summary"] = fsettings.summary_text(
-                eff, guild_id=guild_id, channel_id=channel_id)
+                eff, guild_id=guild_id, channel_id=channel_id,
+                category_id=self.channel_category(
+                    channel_id,
+                    parent_channel_id=item.get("parent_id")))
         else:
             item["settings_summary"] = fsettings.summary_text(
                 eff, guild_id=guild_id, channel_id=channel_id,
+                category_id=self.channel_category(
+                    channel_id,
+                    parent_channel_id=item.get("parent_id")),
                 public=True)
         if channel_type in THREAD_CHANNEL_TYPES:
             self.join_thread_async(channel_id)
@@ -5034,6 +5240,39 @@ class Monitor:
         return True, self._set_proactive(
             action == "opt-in", now, by="owner-dm")
 
+    def _note_quiet_message(self, channel_id, message_id, now):
+        """A message landed in a quiet shared scope: drop the
+        channel's cached history and advance its quiet boundary
+        to this message. The boundary persists (throttled) so a
+        restart does not reopen quiet-era history."""
+        self.history_cache.forget(channel_id)
+        mid = _snowflake_int(message_id)
+        if mid is None or not channel_id:
+            return
+        current = _snowflake_int(self._quiet_cutoff.get(channel_id))
+        if current is not None and current >= mid:
+            return
+        self._quiet_cutoff[channel_id] = str(mid)
+        if now - self._quiet_cutoff_saved_at < 30:
+            return
+        self._quiet_cutoff_saved_at = now
+        try:
+            state = read_json(STATE_PATH, {})
+            if not isinstance(state, dict):
+                state = {}
+            state["quiet_history_cutoff"] = dict(self._quiet_cutoff)
+            write_json_atomic(STATE_PATH, state, 0o600)
+        except Exception as e:
+            log("quiet cutoff save failed (%s)" % type(e).__name__)
+
+    def _past_quiet_cutoff(self, channel_id, entries):
+        cutoff = _snowflake_int(self._quiet_cutoff.get(
+            str(channel_id)))
+        if cutoff is None:
+            return entries
+        return [e for e in entries
+                if (_snowflake_int(e.get("id")) or 0) > cutoff]
+
     def _attach_history(self, item):
         """Fill history/participants at queue time: gateway cache
         first, REST list-messages to top up when the cache is short
@@ -5042,13 +5281,21 @@ class Monitor:
             str(f.get("message_id"))
             for f in item.get("burst_fragments") or []
             if isinstance(f, dict)]
-        history = trim_history(item.get("history") or [],
-                               HISTORY_LIMIT, burst_ids)
+        history = trim_history(
+            self._past_quiet_cutoff(item["channel_id"],
+                                    item.get("history") or []),
+            HISTORY_LIMIT, burst_ids)
         if len(history) < HISTORY_LIMIT:
             fetched = self.api.fetch_history(
                 item["channel_id"], item["message_id"], HISTORY_LIMIT)
             if fetched:
-                rest = [normalize_history_entry(m) for m in fetched]
+                # REST top-up stops at the quiet boundary too:
+                # quiet-era posts are never fetched into context.
+                rest = [e for e in
+                        (normalize_history_entry(m) for m in fetched)
+                        if e]
+                rest = self._past_quiet_cutoff(item["channel_id"],
+                                               rest)
                 merged = {e["id"]: e for e in rest if e}
                 for entry in history:
                     merged.setdefault(entry["id"], entry)
@@ -5522,7 +5769,9 @@ class Monitor:
                           None)
             eff = self.effective_settings(
                 guild_id=(queued or {}).get("guild_id"),
-                channel_id=(queued or {}).get("channel_id"))
+                channel_id=(queued or {}).get("channel_id"),
+                parent_channel_id=(queued or {}).get("parent_id"),
+                category_id=(queued or {}).get("category_id"))
             item, plan = validate_outbox_plan(
                 entry, queue, nonces, self.token,
                 max_chars=eff["reply.max_chars"])
@@ -6974,6 +7223,8 @@ class Monitor:
                     % (gid, status))
                 continue
             for ch in payload:
+                if isinstance(ch, dict) and ch.get("id"):
+                    self.note_channel(ch, guild_id=gid)
                 if isinstance(ch, dict) and ch.get("id") \
                         and ch.get("type") == 0:
                     found[str(ch["id"])] = (
@@ -7384,6 +7635,12 @@ class Monitor:
                             g["id"] for g
                             in (data or {}).get("guilds") or []
                             if isinstance(g, dict) and g.get("id"))
+                        self._start_channel_category_refresh(
+                            g["id"] for g
+                            in (data or {}).get("guilds") or []
+                            if isinstance(g, dict) and g.get("id")
+                            and not isinstance(
+                                g.get("channels"), list))
                         log("gateway: READY as %s (%s), %d guild(s)" % (
                             user.get("username"), self.bot_id,
                             len((data or {}).get("guilds") or [])))
@@ -7405,6 +7662,10 @@ class Monitor:
                         self.note_guild(data)
                         if isinstance(data, dict) and data.get("id"):
                             self._start_bot_role_refresh([data["id"]])
+                            if not isinstance(
+                                    data.get("channels"), list):
+                                self._start_channel_category_refresh(
+                                    [data["id"]])
                     elif event in ("GUILD_MEMBER_ADD",
                                    "GUILD_MEMBER_UPDATE"):
                         self.note_guild_member(data)
@@ -7420,6 +7681,17 @@ class Monitor:
                     elif event == "GUILD_DELETE":
                         if isinstance(data, dict) and data.get("id"):
                             self.guilds.pop(str(data["id"]), None)
+                            with self._channel_lock:
+                                gone = str(data["id"])
+                                self.channel_categories = {
+                                    cid: entry for cid, entry
+                                    in self.channel_categories.items()
+                                    if entry[0] != gone}
+                    elif event in ("CHANNEL_CREATE",
+                                   "CHANNEL_UPDATE"):
+                        self.note_channel(data)
+                    elif event == "CHANNEL_DELETE":
+                        self.note_channel(data, deleted=True)
                     elif event in ("THREAD_CREATE", "THREAD_UPDATE"):
                         self.note_thread(data)
                     elif event == "THREAD_DELETE":

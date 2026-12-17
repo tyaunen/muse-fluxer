@@ -402,6 +402,25 @@ class MangaTest(unittest.TestCase):
         self.assertEqual(rec["failure_count"], 0)
         self.assertFalse(rec["failure_notified"])
 
+    def test_unknown_without_failure_notify_stays_quiet(self):
+        store, rec, due_at = self.due_rec()
+        rec["failure_count"] = 5
+        ok, _ = fmanga.apply_report(
+            store, rec["id"], rec["check"]["nonce"], "unknown",
+            {}, due_at + 60, notify=False)
+        self.assertTrue(ok)
+        self.assertEqual(rec["failure_count"], 6)
+        self.assertFalse(rec["failure_notified"])
+        self.assertEqual(store["notifications"], [])
+        cfg = fmanga.clean_config(
+            {"guild_id": GUILD, "channel_id": CHANNEL,
+             "enabled": True, "failure_notify": False})
+        self.assertFalse(cfg["failure_notify"])
+        cfg = fmanga.clean_config(
+            {"guild_id": GUILD, "channel_id": CHANNEL,
+             "enabled": True})
+        self.assertTrue(cfg["failure_notify"])
+
     def test_expired_check_counts_as_unknown(self):
         store, rec, due_at = self.due_rec()
         expired = fmanga.expire_checks(
@@ -410,6 +429,46 @@ class MangaTest(unittest.TestCase):
         rec = store["items"][rec["id"]]
         self.assertEqual(rec["failure_count"], 1)
         self.assertEqual(rec["last_result"], "expired")
+
+    def test_owner_report_and_check_url(self):
+        store, rec, due_at = self.due_rec()
+        rec["failure_count"] = 3
+        rec["failure_notified"] = True
+        # unknown is not a conclusive fallback result.
+        ok, _ = fmanga.apply_owner_report(
+            store, rec["id"], "unknown", {}, due_at + 60)
+        self.assertFalse(ok)
+        self.assertEqual(rec["failure_count"], 3)
+        # An update via the fallback resets failures and notifies.
+        ok, _ = fmanga.apply_owner_report(
+            store, rec["id"], "updated",
+            {"free_episode": "第51話",
+             "free_episode_date": "2026-12-18",
+             "next_check_at": "2026-12-25T08:00:00+09:00"},
+            due_at + 60)
+        self.assertTrue(ok)
+        self.assertEqual(rec["failure_count"], 0)
+        self.assertFalse(rec["failure_notified"])
+        self.assertEqual(rec["free_episode"], "第51話")
+        self.assertEqual(
+            [n["kind"] for n in store["notifications"]],
+            ["updated"])
+        # check_url: same host only, carried into due entries.
+        got, reason = fmanga.apply_set_check_url(
+            store, rec["id"], "https://other.example/rss/1")
+        self.assertIsNone(got)
+        got, reason = fmanga.apply_set_check_url(
+            store, rec["id"], "https://example.com/rss/series/1")
+        self.assertIsNotNone(got, reason)
+        fmanga.issue_due_checks(store, rec["next_check_at"])
+        entries = fmanga.due_entries(store, rec["next_check_at"])
+        self.assertEqual(entries[0]["check_url"],
+                         "https://example.com/rss/series/1")
+        # A stored cross-host check_url is dropped on load.
+        cleaned = fmanga.clean_store(store)
+        self.assertEqual(
+            cleaned["items"][rec["id"]]["check_url"],
+            "https://example.com/rss/series/1")
 
     # -- notification sending -----------------------------------------
     def queue_update_notification(self):
@@ -503,6 +562,14 @@ class ValidationTest(unittest.TestCase):
             fmanga.normalize_url(
                 "https://EXAMPLE.com:443/manga/?utm_a=1&b=2#x"),
             "https://example.com/manga?b=2")
+
+    def test_check_url_same_host_only(self):
+        self.assertTrue(fmanga.valid_check_url(
+            "https://example.com/rss/series/1", URL))
+        self.assertFalse(fmanga.valid_check_url(
+            "https://other.example/rss/series/1", URL))
+        self.assertFalse(fmanga.valid_check_url(
+            "http://example.com/rss/series/1", URL))
 
     def test_next_morning_jst(self):
         morning = datetime(2026, 12, 12, 7, 0,

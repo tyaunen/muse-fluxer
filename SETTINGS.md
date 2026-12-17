@@ -25,12 +25,20 @@ replace, flock. Override with `MUSE_FLUXER_SETTINGS_PATH` or
 falls back to the wider scope/default in the monitor and is reported
 by `bin/settings.py validate` and `bin/doctor.py`.
 
-Scopes: `global`, `guild:<id>`, `channel:<id>`. Resolution for a
-place is **channel > guild > global > built-in defaults**. A
-thread / forum post also inherits its parent channel's scope:
-**thread channel > parent channel > guild > global**, so quieting
-(or styling) a forum channel covers its posts unless a post has
-its own channel scope.
+Scopes: `global`, `guild:<id>`, `category:<id>`, `channel:<id>`.
+Every channel-settable key is also category-settable (the `all`
+rows below). Resolution for a place is **channel > category >
+guild > global > built-in defaults**. A thread / forum post also
+inherits its parent channel's scope: **thread channel > parent
+channel > category > guild > global** (the category is the parent
+channel's), so quieting (or styling) a category covers its
+channels and their threads/posts, and quieting a forum channel
+covers its posts, unless a narrower scope says otherwise. The
+monitor learns channel→category from the guild ready object's
+`channels` array when present, else one REST channel listing per
+guild, kept current by `CHANNEL_CREATE/UPDATE/DELETE`; while a
+channel's category is unknown the category scope simply does not
+apply there.
 
 ## Keys
 
@@ -61,10 +69,15 @@ nothing is silently coerced.
 
 ## Enforcement (monitor, deterministic)
 
-- **quiet**: in a quiet guild/channel the bot queues nothing —
-  mentions from the owner included. Quiet means quiet; the owner
-  unquiets via DM (or the CLI). A narrower scope can un-quiet
-  (`channel:<id> quiet off` inside a quiet guild).
+- **quiet**: in a quiet guild/category/channel the bot queues
+  nothing — mentions from the owner included. Quiet means quiet;
+  the owner unquiets via DM (or the CLI). A narrower scope can
+  un-quiet (`channel:<id> quiet off` inside a quiet category).
+  Keyword watches never match in a quiet scope either, so no
+  excerpt from there reaches the worker. Quiet-era messages are
+  not kept in the history cache, and the REST history top-up
+  stops at the quiet boundary, so they cannot enter a later
+  item's context after unquieting.
 - **who.dm anyone**: non-owner DMs queue as `kind: "dm"` with
   `owner_dm: false` and speaker `other`; they do **not** wake alone
   (they batch with mentions) and carry no owner powers.
@@ -123,7 +136,8 @@ nothing is silently coerced.
   withheld.
 
 Every queue item carries a `settings` card: the effective values for
-its place, `guild_id`/`channel_id`, `where` (`dm`/`guild`/`group`),
+its place, `guild_id`/`category_id`/`channel_id`, `where`
+(`dm`/`guild`/`group`),
 `speaker` (`owner`/`admin`/`other`/`bot`) and
 `privacy.never_share_count`. The hook passes it through in the wake
 payload.
@@ -153,7 +167,8 @@ never from the action:
 - **Guild admin**: only on a mention item in their own guild, only
   changes that make the bot **quieter** there: `quiet` on,
   `who.server` owner-only, `follow_up_seconds` down, `media.enabled`
-  off — at `guild:<that guild>` or `channel:<that channel>` only.
+  off — at `guild:<that guild>`, `category:<that category>` or
+  `channel:<that channel>` only.
   Never loosen, never unset, never global/other places, never
   privacy, never undo.
 - Everyone else: refused.
@@ -195,7 +210,7 @@ Exact `!settings` / `!設定` (optionally after a bot mention), and
 ## CLI
 
 ```bash
-python3 bin/settings.py show [--guild ID] [--channel ID]
+python3 bin/settings.py show [--guild ID] [--category ID] [--channel ID]
 python3 bin/settings.py set <scope> <key> <value>
 python3 bin/settings.py unset <scope> <key>
 python3 bin/settings.py validate
