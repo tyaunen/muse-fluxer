@@ -118,7 +118,7 @@ reply > mention/dm > name > follow_up), `author`, `author_id`,
 set on verified owner DM work items and on guild/group/thread
 channel items from non-bot authors, which always get the directory
 regardless of `may_generate`; never on non-owner DMs or bot
-authors), `history` (≤8),
+authors), `history` (≤16 messages, text ≤2000 chars each),
 `participants`, `follow_up`, `burst` + `burst_fragments`,
 `backfilled` (true when the message was sent while the bot was
 offline and fetched over REST after a fresh gateway session),
@@ -391,15 +391,16 @@ the feature is off. No guild/channel id is hard-coded.
 
 Registration is conversational: a queue item in the configured
 guild or the owner's DM carries a `manga` card (active titles:
-id/title/platform/url/free episode/cadence/next check/added_by,
-plus caps); other guilds and non-owner DMs get `manga: null`.
+id/title/platform/url/free episode + its direct URL/cadence/
+next check/added_by, plus caps); other guilds and non-owner DMs
+get `manga: null`.
 The worker judges a URL the author gave in their own message on
 public pages (no login/tickets/purchases; criteria in
 `worker-prompt.md`) and answers with a `manga` outbox action:
 `{action: "add", title, platform?, url, free_episode,
-free_episode_date?, latest_episode?, boundary_note?,
-cadence_kind: "regular"|"irregular", cadence_basis?,
-next_check_at (ISO, JST rules), expiry_note?}`,
+free_episode_date?, free_episode_url?, latest_episode?,
+boundary_note?, cadence_kind: "regular"|"irregular",
+cadence_basis?, next_check_at (ISO, JST rules), expiry_note?}`,
 `{action: "remove", id}`, or `{action: "list"}`. The monitor
 re-verifies author/guild from the item (add: configured-guild
 mention or owner DM, anyone there; remove: adder, guild admin,
@@ -414,9 +415,9 @@ replaces the worker's text, success appends a confirmation.
 
 The registry `manga_watches.json` (mode 600, flock, atomic;
 runtime state, not audit-hashed like `watches.json`) holds per
-title: baseline free episode/date, latest episode + free/paid
-boundary, cadence kind/basis, next_check_at, expiry note, last
-check/result, failure count, live check, status
+title: baseline free episode/date/direct URL, latest episode +
+free/paid boundary, cadence kind/basis, next_check_at, expiry
+note, last check/result, failure count, live check, status
 (active/completed/excluded/removed). The monitor issues due
 checks (nonce, 1 h TTL) into `manga_due.json`;
 `hooks/manga-due.sh` leases up to 10 unleased checks to a
@@ -425,8 +426,10 @@ reads only the registered public pages (browser when JS) and
 reports each via `bin/manga-report.py --id --nonce --outcome
 updated|no-update|completed|excluded|unknown [fields]`. The
 report tool validates the live nonce, updates the registry and
-enqueues notifications. Updated advances the baseline and
-notifies once per title+episode; unknown (or an unreported
+enqueues notifications. Updated advances the baseline (with the
+new episode's direct URL, same host as the registered page,
+when the checker confirmed one) and notifies once per
+title+episode; unknown (or an unreported
 expired check) retries next day 08:00 JST and notifies once
 after 3 consecutive failures, resetting on success;
 completed/excluded end the title and notify.
@@ -434,7 +437,10 @@ completed/excluded end the title and notify.
 Notifications live in the registry and are sent by the monitor
 to the configured channel only: structured text built from
 validated fields (`📚 『title』無料最新話が更新されました` +
-episode/date + URL, or completed/excluded/failure variants),
+episode/date + the direct link to that free episode — the
+registered work page only when the episode has no distinct
+same-host URL — or completed/excluded/failure variants with
+the work page),
 channel-guild verified by GET, quiet respected, secret/
 never-share scanned, deduped against sent history, bounded
 retries (8) for transient REST failures, deterministic nonce.

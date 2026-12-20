@@ -14,7 +14,9 @@
   manga.py owner-report     record a conclusive fallback
                             re-check result without a nonce
                             (same fields as manga-report.py,
-                            minus --nonce/unknown)
+                            minus --nonce/unknown; an updated
+                            report's --free-episode-url is the
+                            direct link the notification posts)
   manga.py add              owner/main-chat registration with
                             an already-judged baseline (same
                             fields as the conversational add,
@@ -100,13 +102,15 @@ def cmd_list(args):
         print("no manga titles registered")
         return 0
     for rec in records:
-        print("%s [%s] 『%s』%s free=%s next=%s by=%s %s%s%s" % (
+        print("%s [%s] 『%s』%s free=%s next=%s by=%s %s%s%s%s" % (
             rec["id"], rec["status"], rec["title"],
             " (%s)" % rec["platform"] if rec["platform"] else "",
             rec["free_episode"],
             fmanga.iso_jst(rec["next_check_at"]) or "-",
             rec["added_by_name"] or rec["added_by_id"],
             rec["url"],
+            " free_url=%s" % rec["free_episode_url"]
+            if rec.get("free_episode_url") else "",
             " check=%s" % rec["check_url"]
             if rec.get("check_url") else "",
             " failures=%d" % rec["failure_count"]
@@ -126,6 +130,8 @@ def cmd_failed(args):
                 "free_episode": rec["free_episode"],
                 "free_episode_date":
                     rec["free_episode_date"] or None,
+                "free_episode_url":
+                    rec.get("free_episode_url") or None,
                 "latest_episode": rec["latest_episode"] or None,
                 "boundary_note": rec["boundary_note"] or None,
                 "cadence_kind": rec["cadence_kind"],
@@ -260,6 +266,7 @@ def cmd_add(args):
         "platform": args.platform, "url": args.url,
         "free_episode": args.free_episode,
         "free_episode_date": args.free_episode_date,
+        "free_episode_url": args.free_episode_url,
         "latest_episode": args.latest_episode,
         "boundary_note": args.boundary_note,
         "cadence_kind": args.cadence_kind,
@@ -301,6 +308,7 @@ def cmd_owner_report(args):
     fields = {
         "free_episode": args.free_episode,
         "free_episode_date": args.free_episode_date,
+        "free_episode_url": args.free_episode_url,
         "latest_episode": args.latest_episode,
         "boundary_note": args.boundary_note,
         "cadence_kind": args.cadence_kind,
@@ -361,6 +369,7 @@ def main(argv=None):
     p_add.add_argument("--url", required=True)
     p_add.add_argument("--free-episode", required=True)
     p_add.add_argument("--free-episode-date", default=None)
+    p_add.add_argument("--free-episode-url", default="")
     p_add.add_argument("--latest-episode", default="")
     p_add.add_argument("--boundary-note", default="")
     p_add.add_argument("--cadence-kind", required=True,
@@ -379,6 +388,7 @@ def main(argv=None):
         choices=("updated", "no-update", "completed", "excluded"))
     p_owner.add_argument("--free-episode", default=None)
     p_owner.add_argument("--free-episode-date", default=None)
+    p_owner.add_argument("--free-episode-url", default=None)
     p_owner.add_argument("--latest-episode", default=None)
     p_owner.add_argument("--boundary-note", default=None)
     p_owner.add_argument("--cadence-kind", default=None,

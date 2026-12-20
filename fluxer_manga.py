@@ -17,7 +17,11 @@ for hooks/manga-due.sh + a dedicated checker session, which reports
 through bin/manga-report.py. Notifications are structured text the
 monitor builds from validated fields and sends to the configured
 channel only; neither the worker nor the checker can choose a
-channel or free-form notification text.
+channel or free-form notification text. An update notification
+links directly to the new free episode's page
+(`free_episode_url`, same host as the registered page) when the
+checker could confirm one, and falls back to the registered
+work page when the episode has no distinct URL.
 """
 import ipaddress
 import re
@@ -191,6 +195,14 @@ def valid_check_url(url, base_url):
         return False
 
 
+def valid_episode_url(url, base_url):
+    """Direct link to the free latest episode, posted to the
+    notification channel: public https on the same host as the
+    registered page, so a page the checker read can never make
+    the bot post a link to another site."""
+    return valid_check_url(url, base_url)
+
+
 def normalize_url(url):
     """Duplicate-detection key: scheme/host lowercased, default port
     and fragment dropped, tracking params dropped, trailing slash
@@ -308,6 +320,9 @@ def clean_record(raw):
         "free_episode": free_episode,
         "free_episode_date": optional_date(
             raw.get("free_episode_date")) or "",
+        "free_episode_url": raw["free_episode_url"].strip()
+        if valid_episode_url(raw.get("free_episode_url"),
+                             raw["url"]) else "",
         "latest_episode": optional_field(
             raw.get("latest_episode"), MAX_EPISODE) or "",
         "boundary_note": optional_field(
@@ -439,6 +454,7 @@ def public_item(rec):
         "url": rec["url"],
         "free_episode": rec["free_episode"],
         "free_episode_date": rec["free_episode_date"] or None,
+        "free_episode_url": rec.get("free_episode_url") or None,
         "cadence_kind": rec["cadence_kind"],
         "next_check_at": iso_jst(rec["next_check_at"]),
         "added_by": rec["added_by_name"] or None,
@@ -464,9 +480,9 @@ def card(store, config):
 # ------------------------------------------------------- add / remove
 _ADD_FIELDS = {
     "action", "title", "platform", "url", "free_episode",
-    "free_episode_date", "latest_episode", "boundary_note",
-    "cadence_kind", "cadence_basis", "next_check_at",
-    "expiry_note",
+    "free_episode_date", "free_episode_url", "latest_episode",
+    "boundary_note", "cadence_kind", "cadence_basis",
+    "next_check_at", "expiry_note",
 }
 
 
@@ -489,6 +505,9 @@ def validate_add(raw, now):
     free_date = optional_date(raw.get("free_episode_date"))
     if free_date is None:
         return None, "無料最新話の公開日が正しくありませんでした"
+    episode_url = raw.get("free_episode_url") or ""
+    if episode_url and not valid_episode_url(episode_url, url):
+        return None, "無料最新話のURLが確認できませんでした"
     cadence = _CADENCE.get(str(raw.get("cadence_kind") or ""))
     if cadence is None:
         return None, "定期／不定期の判定がありませんでした"
@@ -500,6 +519,8 @@ def validate_add(raw, now):
         "url": url.strip(),
         "free_episode": free_episode,
         "free_episode_date": free_date,
+        "free_episode_url": episode_url.strip()
+        if isinstance(episode_url, str) else "",
         "cadence_kind": cadence,
         "next_check_at": next_check,
     }
@@ -549,6 +570,7 @@ def apply_add(store, config, fields, author_id, author_name, now,
         "status": "active",
         "free_episode": fields["free_episode"],
         "free_episode_date": fields["free_episode_date"],
+        "free_episode_url": fields.get("free_episode_url") or "",
         "latest_episode": fields["latest_episode"],
         "boundary_note": fields["boundary_note"],
         "cadence_kind": fields["cadence_kind"],
@@ -629,6 +651,8 @@ def due_entries(store, now):
             "check_url": rec.get("check_url") or None,
             "free_episode": rec["free_episode"],
             "free_episode_date": rec["free_episode_date"] or None,
+            "free_episode_url":
+                rec.get("free_episode_url") or None,
             "latest_episode": rec["latest_episode"] or None,
             "boundary_note": rec["boundary_note"] or None,
             "cadence_kind": rec["cadence_kind"],
@@ -641,10 +665,12 @@ def due_entries(store, now):
 
 
 def enqueue_notification(store, rec, kind, now, episode_label="",
-                         episode_date="", reason=""):
+                         episode_date="", reason="", url=""):
     """Queue one structured notification, deduped by kind+title
     (+episode for updates). Returns the entry or None (duplicate
-    of a pending/sent one)."""
+    of a pending/sent one). `url` is the direct free-episode link
+    for an update; anything that is not a same-host public https
+    URL falls back to the registered work page."""
     if kind == "updated":
         dedupe = "updated:%s:%s" % (
             rec["id"], episode_label.casefold())
@@ -663,7 +689,8 @@ def enqueue_notification(store, rec, kind, now, episode_label="",
         "title": rec["title"],
         "episode_label": episode_label,
         "episode_date": episode_date,
-        "url": rec["url"],
+        "url": url.strip() if valid_episode_url(url, rec["url"])
+        else rec["url"],
         "reason": reason,
         "dedupe_key": dedupe,
         "status": "pending",
@@ -785,6 +812,14 @@ def _apply_outcome(store, rec, outcome, fields, now,
         expiry = optional_field(fields.get("expiry_note"), MAX_NOTE)
         if None in (latest, boundary, basis, expiry):
             return False, "a report field was too long"
+        episode_url = fields.get("free_episode_url") or ""
+        if episode_url and not valid_episode_url(
+                episode_url, rec["url"]):
+            return False, ("free_episode_url must be a public "
+                           "https URL on the same host as the "
+                           "registered page")
+        episode_url = episode_url.strip() \
+            if isinstance(episode_url, str) else ""
         if outcome == "updated":
             label = sanitize_field(fields.get("free_episode"),
                                    MAX_EPISODE)
@@ -794,12 +829,20 @@ def _apply_outcome(store, rec, outcome, fields, now,
             if label.casefold() == rec["free_episode"].casefold():
                 # Replay / no real advance: never re-notify.
                 outcome = "no-update"
+                if episode_url:
+                    rec["free_episode_url"] = episode_url
             else:
                 rec["free_episode"] = label
                 rec["free_episode_date"] = date
+                # The old episode link is stale now; an empty
+                # one means this episode has no distinct URL
+                # and the notification falls back to the work
+                # page.
+                rec["free_episode_url"] = episode_url
                 enqueue_notification(
                     store, rec, "updated", now,
-                    episode_label=label, episode_date=date)
+                    episode_label=label, episode_date=date,
+                    url=episode_url)
         if latest:
             rec["latest_episode"] = latest
         if boundary:

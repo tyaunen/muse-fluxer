@@ -72,9 +72,10 @@ What works:
   thread under it. @mention / name / follow-up / DM answers post
   as plain standalone messages (空中リプライ). Monitor-enforced,
   whatever the worker asks for.
-- Conversation context: queue items carry up to 8 history messages
-  from the channel (gateway cache, topped up via REST list-messages)
-  and the recent participants, addressable as `<@id>`.
+- Conversation context: queue items carry up to 16 history messages
+  from the channel (gateway cache, topped up via REST list-messages;
+  each message's text is cut to 2000 characters) and the recent
+  participants, addressable as `<@id>`.
 - Follow-up window: for ~120s after the bot answers someone in a
   channel, that author's messages there queue without a mention
   (`follow_up: true`). The worker answers only when the content is
@@ -269,7 +270,10 @@ What works:
   reports via `bin/manga-report.py`
   (updated/no-update/completed/excluded/unknown, live nonce
   required). Unknowns retry next day 08:00 JST and notify once
-  after 3 in a row. Notifications are structured text the
+  after 3 in a row. An update notification links straight to
+  the new free episode's page (same host as the registered
+  page; the work page only when the episode has no distinct
+  URL). Notifications are structured text the
   monitor builds from validated fields and sends to the
   configured channel only (channel-guild, quiet, secret/
   never-share and dedupe checked, bounded retries) — neither

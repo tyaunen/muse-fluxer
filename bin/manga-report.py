@@ -6,12 +6,16 @@ Exact CLI (one call per check in the wake payload's DATA block):
     python3 ~/muse-fluxer/bin/manga-report.py --id <id> \\
         --nonce <nonce> --outcome updated \\
         --free-episode "第51話" --free-episode-date 2026-12-18 \\
+        --free-episode-url https://example.com/episode/51 \\
         --next-check-at 2026-12-25T08:00:00+09:00
 
 Outcomes: updated | no-update | completed | excluded | unknown.
 updated/no-update require --next-check-at (ISO-8601 with offset,
 JST rules in manga-checker-prompt.md); updated also requires
---free-episode. Optional: --free-episode-date, --latest-episode,
+--free-episode, and --free-episode-url (the direct link to that
+episode, same host as the registered page) whenever the episode
+has its own URL — the update notification links to it instead of
+the work page. Optional: --free-episode-date, --latest-episode,
 --boundary-note, --cadence-kind regular|irregular,
 --cadence-basis, --expiry-note, --reason (completed/excluded).
 
@@ -80,6 +84,7 @@ def main(argv=None):
                  "unknown"))
     parser.add_argument("--free-episode", default=None)
     parser.add_argument("--free-episode-date", default=None)
+    parser.add_argument("--free-episode-url", default=None)
     parser.add_argument("--latest-episode", default=None)
     parser.add_argument("--boundary-note", default=None)
     parser.add_argument("--cadence-kind", default=None,
@@ -93,6 +98,7 @@ def main(argv=None):
     fields = {
         "free_episode": args.free_episode,
         "free_episode_date": args.free_episode_date,
+        "free_episode_url": args.free_episode_url,
         "latest_episode": args.latest_episode,
         "boundary_note": args.boundary_note,
         "cadence_kind": args.cadence_kind,

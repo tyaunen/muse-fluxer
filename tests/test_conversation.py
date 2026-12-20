@@ -42,13 +42,22 @@ class HistoryTest(unittest.TestCase):
     def test_trim_limit_text_and_exclusions(self):
         entries = [{
             "id": str(i), "author": "a%d" % i, "author_id": str(i),
-            "bot": False, "text": "x" * 500, "ts": None,
+            "bot": False, "text": "x" * 2500, "ts": None,
         } for i in range(20)]
         kept = monitor.trim_history(entries, limit=8,
                                     exclude_ids=["19", "18"])
         self.assertEqual(len(kept), 8)
         self.assertEqual(kept[-1]["id"], "17")
-        self.assertTrue(all(len(e["text"]) == 300 for e in kept))
+        self.assertTrue(all(len(e["text"]) == 2000 for e in kept))
+
+    def test_default_history_limit_is_16(self):
+        self.assertEqual(monitor.HISTORY_LIMIT, 16)
+        cache = monitor.ChannelHistory()
+        for i in range(20):
+            cache.observe(msg(id=str(i), content="m%d" % i))
+        hist = cache.history_before("2000", "19")
+        self.assertEqual([h["id"] for h in hist],
+                         [str(i) for i in range(3, 19)])
 
     def test_cache_before_trigger_and_bounded(self):
         cache = monitor.ChannelHistory(per_channel=5, max_channels=2)

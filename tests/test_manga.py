@@ -23,6 +23,8 @@ OWNER = "222"
 NOW = datetime(2026, 12, 12, 17, 0,
                tzinfo=fmanga.JST).timestamp()
 URL = "https://example.com/manga/title1"
+EP50 = "https://example.com/episode/50"
+EP51 = "https://example.com/episode/51"
 
 
 class FakeAPI:
@@ -57,6 +59,7 @@ def add_action(**overrides):
             "platform": "テストコミック", "url": URL,
             "free_episode": "第50話",
             "free_episode_date": "2026-12-11",
+            "free_episode_url": EP50,
             "latest_episode": "第52話",
             "boundary_note": "第51話以降はチケット",
             "cadence_kind": "regular",
@@ -126,6 +129,7 @@ class MangaTest(unittest.TestCase):
     def test_add_registers_baseline_and_confirms(self):
         rec = self.add_one()
         self.assertEqual(rec["free_episode"], "第50話")
+        self.assertEqual(rec["free_episode_url"], EP50)
         self.assertEqual(rec["status"], "active")
         self.assertEqual(rec["added_by_id"], "555")
         self.assertEqual(
@@ -216,7 +220,11 @@ class MangaTest(unittest.TestCase):
                 {"free_episode": ""},
                 {"cadence_kind": "weekly"},
                 {"next_check_at": "2026-12-12T08:00:00+09:00"},
-                {"free_episode_date": "2026-13-01"}):
+                {"free_episode_date": "2026-13-01"},
+                {"free_episode_url":
+                 "https://other.example/episode/50"},
+                {"free_episode_url":
+                 "http://example.com/episode/50"}):
             ok, _line = self.mon.apply_manga(
                 item(message_id="v%s" % abs(hash(
                     json.dumps(overrides, sort_keys=True)))),
@@ -296,6 +304,7 @@ class MangaTest(unittest.TestCase):
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0]["id"], rec["id"])
         self.assertEqual(entries[0]["free_episode"], "第50話")
+        self.assertEqual(entries[0]["free_episode_url"], EP50)
         # A second tick does not reissue while the check is live.
         self.mon._manga_last = 0
         self.mon.manga_tick(now=due_at + 60)
@@ -307,31 +316,67 @@ class MangaTest(unittest.TestCase):
     def test_report_updated_advances_and_notifies_once(self):
         store, rec, due_at = self.due_rec()
         nonce = rec["check"]["nonce"]
+        # A cross-host episode link is refused and changes
+        # nothing; the live check can still be reported.
+        ok, _ = fmanga.apply_report(
+            store, rec["id"], nonce, "updated",
+            {"free_episode": "第51話",
+             "free_episode_url":
+                 "https://other.example/episode/51",
+             "next_check_at": "2026-12-25T08:00:00+09:00"},
+            due_at + 60)
+        self.assertFalse(ok)
+        self.assertEqual(
+            store["items"][rec["id"]]["free_episode"], "第50話")
+        self.assertEqual(store["notifications"], [])
         ok, msg = fmanga.apply_report(
             store, rec["id"], nonce, "updated",
             {"free_episode": "第51話",
              "free_episode_date": "2026-12-18",
+             "free_episode_url": EP51,
              "next_check_at": "2026-12-25T08:00:00+09:00"},
             due_at + 60)
         self.assertTrue(ok, msg)
         rec = store["items"][rec["id"]]
         self.assertEqual(rec["free_episode"], "第51話")
+        self.assertEqual(rec["free_episode_url"], EP51)
         self.assertIsNone(rec["check"])
         self.assertEqual(len(store["notifications"]), 1)
         entry = store["notifications"][0]
         self.assertEqual(entry["kind"], "updated")
-        self.assertIn("第51話（2026-12-18公開）",
-                      fmanga.notification_text(entry))
+        # The notification links straight to the new free
+        # episode, not to the work page.
+        self.assertEqual(entry["url"], EP51)
+        text = fmanga.notification_text(entry)
+        self.assertIn("第51話（2026-12-18公開）", text)
+        self.assertTrue(text.endswith(EP51))
+        self.assertNotIn(URL, text)
         # Replay with the same episode never re-notifies.
         fmanga.issue_due_checks(store, rec["next_check_at"])
         nonce2 = store["items"][rec["id"]]["check"]["nonce"]
         ok, _ = fmanga.apply_report(
             store, rec["id"], nonce2, "updated",
             {"free_episode": "第51話",
+             "free_episode_url": EP51,
              "next_check_at": "2027-01-01T08:00:00+09:00"},
             rec["next_check_at"] + 60)
         self.assertTrue(ok)
         self.assertEqual(len(store["notifications"]), 1)
+
+    def test_report_updated_without_episode_url_falls_back(self):
+        # An episode with no distinct URL still notifies, with
+        # the work page as the link, and the stale baseline
+        # episode link is cleared.
+        store, rec, due_at = self.due_rec()
+        ok, msg = fmanga.apply_report(
+            store, rec["id"], rec["check"]["nonce"], "updated",
+            {"free_episode": "第51話",
+             "next_check_at": "2026-12-25T08:00:00+09:00"},
+            due_at + 60)
+        self.assertTrue(ok, msg)
+        rec = store["items"][rec["id"]]
+        self.assertEqual(rec["free_episode_url"], "")
+        self.assertEqual(store["notifications"][0]["url"], URL)
 
     def test_report_wrong_nonce_changes_nothing(self):
         store, rec, due_at = self.due_rec()
@@ -439,20 +484,24 @@ class MangaTest(unittest.TestCase):
             store, rec["id"], "unknown", {}, due_at + 60)
         self.assertFalse(ok)
         self.assertEqual(rec["failure_count"], 3)
-        # An update via the fallback resets failures and notifies.
+        # An update via the fallback resets failures and notifies
+        # with the direct episode link.
         ok, _ = fmanga.apply_owner_report(
             store, rec["id"], "updated",
             {"free_episode": "第51話",
              "free_episode_date": "2026-12-18",
+             "free_episode_url": EP51,
              "next_check_at": "2026-12-25T08:00:00+09:00"},
             due_at + 60)
         self.assertTrue(ok)
         self.assertEqual(rec["failure_count"], 0)
         self.assertFalse(rec["failure_notified"])
         self.assertEqual(rec["free_episode"], "第51話")
+        self.assertEqual(rec["free_episode_url"], EP51)
         self.assertEqual(
             [n["kind"] for n in store["notifications"]],
             ["updated"])
+        self.assertEqual(store["notifications"][0]["url"], EP51)
         # check_url: same host only, carried into due entries.
         got, reason = fmanga.apply_set_check_url(
             store, rec["id"], "https://other.example/rss/1")
@@ -477,6 +526,7 @@ class MangaTest(unittest.TestCase):
             store, rec["id"], rec["check"]["nonce"], "updated",
             {"free_episode": "第51話",
              "free_episode_date": "2026-12-18",
+             "free_episode_url": EP51,
              "next_check_at": "2026-12-25T08:00:00+09:00"},
             due_at + 60)
         self.assertTrue(ok)
@@ -493,7 +543,8 @@ class MangaTest(unittest.TestCase):
         self.assertIn("『テスト作品』無料最新話が更新されました",
                       text)
         self.assertIn("第51話（2026-12-18公開）", text)
-        self.assertIn(URL, text)
+        self.assertTrue(text.endswith(EP51))
+        self.assertNotIn(URL, text)
         self.assertEqual(
             self.mon.process_manga_notifications_once(
                 now=now + 60), 0)
@@ -570,6 +621,14 @@ class ValidationTest(unittest.TestCase):
             "https://other.example/rss/series/1", URL))
         self.assertFalse(fmanga.valid_check_url(
             "http://example.com/rss/series/1", URL))
+
+    def test_episode_url_same_host_only(self):
+        self.assertTrue(fmanga.valid_episode_url(EP51, URL))
+        self.assertFalse(fmanga.valid_episode_url(
+            "https://other.example/episode/51", URL))
+        self.assertFalse(fmanga.valid_episode_url(
+            "http://example.com/episode/51", URL))
+        self.assertFalse(fmanga.valid_episode_url("", URL))
 
     def test_next_morning_jst(self):
         morning = datetime(2026, 12, 12, 7, 0,

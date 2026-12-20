@@ -97,7 +97,7 @@ clean checkout + watchdog restart, else refuse with instructions.
 hooks/watchdog-hook.sh alerts the main chat on token rejection,
 crash loops and stuck queues. See PROTOCOL.md.
 
-Conversation features (Phase 1): each queue item carries up to 8
+Conversation features (Phase 1): each queue item carries up to 16
 history messages and the channel participants; rapid fragments from
 one author coalesce into one burst item; after the bot answers
 someone in a channel, that author's messages there queue without a
@@ -240,8 +240,8 @@ MAX_TEXT = 4000            # Fluxer bot message limit (per message)
 MAX_PARTS = 4              # outbox `parts` cap; more fold into the last
 MAX_TOTAL_TEXT = 8000      # budget across all parts of one answer
 MAX_REACTIONS = 5          # emoji per answer
-HISTORY_LIMIT = 8          # history messages attached to a queue item
-HISTORY_TEXT = 300         # per-message history text cut
+HISTORY_LIMIT = 16         # history messages attached to a queue item
+HISTORY_TEXT = 2000        # per-message history text cut
 CACHE_PER_CHANNEL = 30     # gateway messages remembered per channel
 CACHE_CHANNELS = 100       # channels remembered (LRU eviction)
 FOLLOW_UP_SECS = 120       # conversational window after a bot reply

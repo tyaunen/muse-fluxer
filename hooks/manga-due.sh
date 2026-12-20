@@ -83,9 +83,10 @@ hook_state_set "$(jq -cn --argjson st "$state" --argjson e "$entries" \
 
 prompt=$(sed "s|{{PKG_DIR}}|$PKG_DIR|g" "$PKG_DIR/manga-checker-prompt.md")
 data=$(printf '%s' "$due" | jq -c \
-    '.[] | {id, nonce, title, platform, url, free_episode,
-            free_episode_date, latest_episode, boundary_note,
-            cadence_kind, cadence_basis, expiry_note, expires}')
+    '.[] | {id, nonce, title, platform, url, check_url,
+            free_episode, free_episode_date, free_episode_url,
+            latest_episode, boundary_note, cadence_kind,
+            cadence_basis, expiry_note, expires}')
 # The hook runtime's wake payload must be JSON; the checker
 # prompt + delimited DATA block ride in its `prompt` field.
 payload=$(jq -cn --arg prompt "$prompt

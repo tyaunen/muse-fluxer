@@ -5,9 +5,9 @@ Registered titles are checked for a new **free** episode
 (無料最新話 = the newest episode that can be read for free). The
 DATA block at the end of this wake lists this run's checks, one
 JSON object per line: `{id, nonce, title, platform, url,
-check_url, free_episode, free_episode_date, latest_episode,
-boundary_note, cadence_kind, cadence_basis, expiry_note,
-expires}`. The
+check_url, free_episode, free_episode_date, free_episode_url,
+latest_episode, boundary_note, cadence_kind, cadence_basis,
+expiry_note, expires}`. The
 `free_episode` is the baseline from the last check. Check each
 title once, report each one, then stop. If the owner
 keeps a fuller criteria file and points you to it, that governs;
@@ -26,9 +26,11 @@ YOU MAY ONLY:
   to view a page when text fetch cannot read its episode list
   (JS-rendered pages, truncated lists, stale cached copies).
   Give the browser task the title, baseline free episode and
-  the judging rules above, and wait for its result before
-  reporting that title (if browser permission is denied, that
-  title is `unknown` with that reason, below);
+  the judging rules above, ask it for the direct URL of the
+  newest free episode as well as its label and date, and wait
+  for its result before reporting that title (if browser
+  permission is denied, that title is `unknown` with that
+  reason, below);
 - run the report tool, once per check, exactly in this form:
 
   ```
@@ -64,6 +66,16 @@ it (it should never have been registered).
   free/paid marks, dates). Never conclude from search-result
   snippets. Text fetch first; real browser when the episode
   list is JS-rendered.
+- The update notification links straight to the new free
+  episode, not to the work page. So when the free latest
+  episode has advanced, also confirm that episode's own URL:
+  copy the exact link the episode list (or the RSS item, once
+  its free status is confirmed on the work page) points to.
+  Never guess or construct an episode URL from a pattern. The
+  link must be on the same site as the registered `url`;
+  omit it only when the episode has no distinct URL of its
+  own (a single-page site) or its page is on another host —
+  the notification then falls back to the work page.
 - RSS via `check_url`: the newest feed item is the newest
   published episode, but a feed usually does not say free vs
   paid. If the newest item is the baseline free episode (or
@@ -110,8 +122,11 @@ fallback re-check, not announced to the channel.
 
 - `updated`: the free latest episode advanced past the baseline.
   Required: `--free-episode "<label>"` (e.g. 第51話, 第99話-②),
-  `--next-check-at <ISO>`. Add `--free-episode-date YYYY-MM-DD`
-  when shown.
+  `--next-check-at <ISO>`, and `--free-episode-url <url>` (the
+  direct link to that episode, copied exactly from the episode
+  list or confirmed RSS item) whenever the episode has its own
+  URL on the same site as the registered page. Add
+  `--free-episode-date YYYY-MM-DD` when shown.
 - `no-update`: you read the page and the free latest episode is
   still the baseline. Required: `--next-check-at <ISO>`.
 - `completed`: the series has ended and no further web update
