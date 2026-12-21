@@ -56,6 +56,8 @@ apply there.
 | `reply.max_chars` | 50-8000, total across parts | 8000 | all |
 | `reply.style` | free-text guidance, ≤500 chars | empty | all |
 | `quiet` | on/off | off | all |
+| `x_embed.enabled` | on/off (expand a lone X status link via vxTwitter) | on | all |
+| `x_embed.wait_seconds` | 1-30 (card-confirmation wait before one REST re-fetch) | 5 | global |
 | `privacy.never_share` | list of phrases (3-200 chars, ≤50) | empty | global |
 | `proactive.enabled` | on/off (opt-in check-ins; global value is what counts) | off | all |
 | `presence.status` | text ≤128 (published as the gateway custom status) | empty | global |
@@ -70,14 +72,18 @@ nothing is silently coerced.
 ## Enforcement (monitor, deterministic)
 
 - **quiet**: in a quiet guild/category/channel the bot queues
-  nothing — mentions from the owner included. Quiet means quiet;
+  nothing — mentions from the owner included. Quiet means no
+  conversation;
   the owner unquiets via DM (or the CLI). A narrower scope can
   un-quiet (`channel:<id> quiet off` inside a quiet category).
   Keyword watches never match in a quiet scope either, so no
   excerpt from there reaches the worker. Quiet-era messages are
   not kept in the history cache, and the REST history top-up
   stops at the quiet boundary, so they cannot enter a later
-  item's context after unquieting.
+  item's context after unquieting. The one deterministic exception
+  is X link expansion below: it queues nothing and enters no
+  history or watch, so it still runs in quiet scopes unless
+  `x_embed.enabled` is off there.
 - **who.dm anyone**: non-owner DMs queue as `kind: "dm"` with
   `owner_dm: false` and speaker `other`; they do **not** wake alone
   (they batch with mentions) and carry no owner powers.
@@ -103,6 +109,22 @@ nothing is silently coerced.
   monitor logs it (no phrase, no text) and DMs the owner a generic
   notice once. Phrases never appear on queue items (only a count),
   in summaries, in confirmations, or in logs.
+- **x_embed.enabled / x_embed.wait_seconds**: a guild message whose
+  only URL is one X/Twitter status link gets a standalone
+  vxTwitter follow-up message in the same channel (not a reply);
+  the original card is suppressed only after Fluxer confirms a
+  card on the bot post (waiting up to `x_embed.wait_seconds`, then
+  one REST re-fetch). Quiet does not stop this expansion;
+  `x_embed.enabled` is the switch in quiet scopes too. Turning it
+  off stops new expansions; existing bot posts
+  are still cleaned up when their original is edited to a
+  different target or deleted. See README "X link expansion".
+  The standalone X bot has its own `settings.json` under
+  `~/.config/fluxer-x-embed-bot/` (same keys/scopes; edit it with
+  `MUSE_FLUXER_SETTINGS_PATH=~/.config/fluxer-x-embed-bot/settings.json
+  bin/settings.py ...` — it has no `!settings` command). Which bot
+  claims which posts is the `x_embed_scope` config.json key
+  (`all`/`thread`/`non-thread`/`none`), not a setting.
 
 - **proactive.enabled**: with no opt-out recorded in
   `proactive.json`, the monitor queues at most 2 check-in slots a
@@ -167,8 +189,8 @@ never from the action:
 - **Guild admin**: only on a mention item in their own guild, only
   changes that make the bot **quieter** there: `quiet` on,
   `who.server` owner-only, `follow_up_seconds` down, `media.enabled`
-  off — at `guild:<that guild>`, `category:<that category>` or
-  `channel:<that channel>` only.
+  off, `x_embed.enabled` off — at `guild:<that guild>`,
+  `category:<that category>` or `channel:<that channel>` only.
   Never loosen, never unset, never global/other places, never
   privacy, never undo.
 - Everyone else: refused.
@@ -200,7 +222,8 @@ Exact `!settings` / `!設定` (optionally after a bot mention), and
   `settings_command` + `settings_summary`; the worker sends the
   summary as-is.
 - Anyone else: brief public summary (quiet / who.server /
-  media.enabled / follow-up) — no style text, no who.dm, no counts.
+  media.enabled / x_embed.enabled / follow-up) — no style text, no
+  who.dm, no counts.
 - Quiet scopes suppress the command for everyone (owner included);
   `who.server owner-only` suppresses non-owners; non-owner DMs only
   when `who.dm` is `anyone`.

@@ -29,8 +29,12 @@ TOKEN_PATH = os.path.join(CONFIG_DIR, "bot_token")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 DEFAULT_INSTANCE = "https://fluxer.app"
 DEFAULT_INVITE_BASE = "https://api.fluxer.app"
-# ViewChannel (1024) + SendMessages (2048) + ReadMessageHistory (65536)
-PERMISSIONS = 68608
+# ViewChannel (1024) + SendMessages (2048) + ManageMessages (8192)
+# + EmbedLinks (16384) + ReadMessageHistory (65536)
+# + SendMessagesInThreads (1 << 38).  ManageMessages/EmbedLinks are
+# for X link expansion: post the vxTwitter reply, then suppress the
+# original card with a flags-only PATCH once the new card exists.
+PERMISSIONS = 274878000128
 USER_AGENT = "muse-fluxer/0.1 (Muse personal agent bot)"
 
 

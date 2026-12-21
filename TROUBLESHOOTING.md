@@ -124,6 +124,34 @@ Work the pipeline in order:
   never the requester's own, non-owners only in the guild/channel
   they asked in, with a 15-minute notification cooldown.
 
+## X link not expanded / bot post disappeared
+
+- `grep x-embed monitor.log` — every outcome logs the source id
+  and a reason (`card_not_generated`, `bot_missing_…`,
+  `author_missing_EMBED_LINKS`, `suppress_rejected_…`, `disabled`,
+  …). Quiet does not block expansion; check `x_embed.enabled` for
+  that scope instead. No line at all: the message was not a candidate
+  (more than one URL, code/angle-bracket URL, bot/webhook,
+  already-suppressed, DM/group, or sent while the bot was offline
+  — backfill never starts expansion).
+- `card_not_generated`: Fluxer attached no card to the vxTwitter
+  post within `x_embed.wait_seconds` + one re-fetch, so the bot
+  post was deleted and the original left as-is, by design. Check
+  the same vxTwitter URL by hand; raising the wait
+  (`bin/settings.py set global x_embed.wait_seconds 15`) helps only
+  if cards are merely slow.
+- `bot_missing_…` / `suppress_rejected_403`: the bot role (or a
+  channel overwrite) lacks a required permission — View Channel,
+  Read Message History, Send Messages (threads: Send Messages in
+  Threads), Embed Links, Manage Messages. A new invite link does
+  not change an already-joined bot; edit its server role. In an
+  elevated-MFA guild, Manage Messages also needs the application
+  owner to have an authenticator (`TWO_FACTOR_REQUIRED`).
+- Doctor reports `x_embeds.json` malformed: expansion is paused
+  rather than overwriting the mapping. Inspect/fix the file (or
+  move it aside, accepting that existing bot posts lose their
+  edit/delete cleanup), then restart.
+
 ## Settings refused
 
 - The monitor's refusal line in the reply is the reason: settings
@@ -201,3 +229,28 @@ python3 ~/muse-fluxer/bin/update.py check
 python3 ~/muse-fluxer/bin/telemetry.py show
 ls -l ~/muse-fluxer/.seen-*                # hook liveness
 ```
+
+## Standalone X bot
+
+- Check it with `bin/doctor-x-embed-bot.py`; logs are
+  `x-embed-bot-runtime/monitor.log`, state is
+  `x-embed-bot-runtime/x_embeds.json` (both separate from the main
+  bot). Restart: kill the pid in `x-embed-bot-runtime/monitor.pid`,
+  then `bash watchdog-x-embed-bot.sh`. "not connected yet" means
+  `~/.config/fluxer-x-embed-bot/` has no token/config: run
+  `bin/connect-x-embed-bot.py` (SETUP.md).
+- Public thread not expanded: the bot joins public/announcement
+  threads automatically after READY and on thread creation; check
+  the log for `joined thread` / join failures (archived/locked
+  threads and missing View Channel / Send Messages in Threads
+  refuse). Private thread: it only acts after being added as a
+  member or mentioned there — it cannot see inside beforehand.
+- Duplicate vxTwitter posts: both bots are claiming. The
+  standalone bot is always all-scoped; set the main bot's config
+  `x_embed_scope` to `"none"` and restart the main
+  bot (SETUP.md). Its settings are separate too:
+  `MUSE_FLUXER_SETTINGS_PATH=~/.config/fluxer-x-embed-bot/settings.json
+  bin/settings.py show`.
+- Token rejected: reset that application's bot token and rerun
+  `bin/connect-x-embed-bot.py --token-file ...`; the watch hook
+  deliberately does not restart it meanwhile.

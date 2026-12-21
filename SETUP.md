@@ -44,7 +44,13 @@ never put the token in a shell command. Then run:
 
 It reads and deletes that file, validates the token via
 `GET /v1/users/@me`, saves the token and `config.json` (mode 600),
-and prints the invite link. Exit status:
+and prints the invite link. The invite asks for View Channel, Send
+Messages, Manage Messages, Embed Links, Read Message History and
+Send Messages in Threads — Manage Messages/Embed Links are what X
+link expansion needs to post the standalone vxTwitter message and then suppress
+the original card. An already-joined bot does not gain permissions
+from a new invite link; grant them on its server role (and check
+channel overwrites) instead. Exit status:
 
 - **0**: done. Go on.
 - **2**: wrong paste or a reset token; nothing was saved. Send the
@@ -75,8 +81,6 @@ Register these hooks with the Muse hook runtime:
 | `hooks/watch-due.sh` | 60 s | a dedicated checker chat, not the main or worker one | `You are muse-fluxer's web watch checker. The wake payload below is your whole prompt and this run's checks; follow it exactly.` |
 | `hooks/main-relay-watch.sh` | 5 s | the MAIN chat | `Owner message relayed from Fluxer DM (see PROTOCOL.md "Main-chat relay"). The wake payload below is the owner's instruction with provenance; act on it in this main chat.` |
 | `hooks/manga-due.sh` | 60 s | a dedicated manga checker chat, not the main or worker one (only with `manga.json` configured; see README) | `You are muse-fluxer's web-manga update checker. The wake payload below is your whole prompt and this run's checks; follow it exactly.` |
-| `hooks/persona-candidates-watch.sh` | 60 s | a dedicated persona-review side chat | `New persona candidate(s) landed in the muse-fluxer 候補箱 from Fluxer replies; review them with the owner before anything is written into the persona (see PROTOCOL.md "Persona candidates").` |
-| `hooks/audit-hook.sh` | 60 s | the MAIN chat | `muse-fluxer integrity audit findings (see PROTOCOL.md "Integrity audit"). The wake payload below lists changed/added/removed files and security events by path/kind/severity only; review them with the owner and re-baseline with bin/audit.py only after that review.` |
 | `hooks/watchdog-hook.sh` | 10 min | the MAIN chat | `muse-fluxer needs attention (see TROUBLESHOOTING.md). The wake payload below summarizes the problem; diagnose with bin/doctor.py --no-dm and monitor.log, fix what you can, and tell the owner what needs them (e.g. a token reset).` |
 
 If the hook runtime only registers scripts from a fixed directory
@@ -120,7 +124,9 @@ server channel, and confirm the assistant answers.
 
 That's it: owner DMs and server mentions get replies; other
 people's DMs are ignored unless the `who.dm` setting allows them;
-reminders and Fluxer/web watches work through the `schedule`
+a lone X status link in a server gets a standalone vxTwitter card message
+(`x_embed.enabled`, on by default); reminders and Fluxer/web
+watches work through the `schedule`
 action, media generation is gated by the media settings, and
 settings change via owner DM, `!settings`, or `bin/settings.py`
 (see SETTINGS.md). Owner commands (`bin/fluxer-api.py`),
@@ -133,3 +139,52 @@ https `telemetry_endpoint` in config.json) and update notices
 (`update.url` / git checkout, `bin/update.py`) are likewise opt-in
 and off/unconfigured by default; when something misbehaves, see
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+
+## Optional: standalone X-link expansion bot
+
+A second, narrow bot that only expands lone X status links in
+guild channels and threads (public, announcement and private), so
+the main bot does not handle link expansion anywhere. It shares the expansion
+state machine but has its own application, token, config
+(`~/.config/fluxer-x-embed-bot/`) and runtime
+(`x-embed-bot-runtime/`), and never queues conversation, caches
+history, matches watches, answers `!settings`, or loads plugins /
+telemetry.
+
+1. Create a second Fluxer application + Bot (User settings →
+   Developer → Applications), e.g. named "Xリンク展開".
+2. Save its token through the connect script (token file is deleted
+   after reading, never put the token in a shell command):
+
+   ```
+   .venv/bin/python3 bin/connect-x-embed-bot.py \
+       --name "Xリンク展開" \
+       --token-file ~/.config/fluxer-x-embed-bot/incoming/token
+   ```
+
+   The invite asks only for View Channel, Send Messages, Manage
+   Messages, Embed Links, Read Message History and Send Messages
+   in Threads — never Administrator. Open the invite link, add it
+   to the server, and check its role/channel overwrites grant those
+   six permissions where it should work.
+3. Start and check it:
+
+   ```
+   ./watchdog-x-embed-bot.sh
+   .venv/bin/python3 bin/doctor-x-embed-bot.py
+   ```
+
+   It auto-joins public/announcement threads. For a private
+   thread, add the bot as a member (or mention it); it joins and
+   expands from then on. Archived/locked threads are skipped.
+4. Register `hooks/x-embed-bot-watch.sh` every 10 minutes to the
+   MAIN chat (same shape as the watchdog hook) so a dead standalone
+   bot restarts with backoff and token rejection / crash loops wake
+   the owner. Before the token exists it stays silent.
+5. Only after the standalone bot is verified live, partition the
+   work: add `"x_embed_scope": "none"` to the main bot's
+   `~/.config/muse-fluxer/config.json` and restart the main bot.
+   Until then both bots can claim the same posts, so do not leave
+   both running unpartitioned. Existing active expansions owned
+   by the main bot are not transferred; switch when few are active
+   or clear them first.

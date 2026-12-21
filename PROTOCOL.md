@@ -82,6 +82,7 @@ owner/proactive/relay IO:
 | `manga_due.json` | monitor → checker hook | due manga checks + nonces |
 | `persona_candidates.json` | monitor, `persona-candidates.py` | persona candidates (候補箱) + review outcomes |
 | `announcement_outbox.json` | `announce.py` → monitor | owner-configured announcement URL queue + sent history |
+| `x_embeds.json` | monitor | X expansion original→bot mapping (hashes/ids/target URL only) |
 | `telemetry.json` | monitor → `telemetry.py` | local aggregate counts (opt-in) |
 | `update_notice.json` | monitor → watchdog hook, `update.py` | last update check + notified version |
 | `update_request.json` | monitor → `update.py` helper | pending/applied update request |
@@ -349,6 +350,100 @@ Relay to the main chat is narrower and deterministic:
   The hook never edits `main_relay.json`; a dry run consumes
   nothing.
 
+## X link expansion
+
+Deterministic monitor behavior, no queue item and no worker
+involvement. A live guild `MESSAGE_CREATE` (text, announcement,
+voice/stage text, or thread/forum post) whose only URL is one
+X/Twitter status link — host `x.com`/`twitter.com` optionally with
+`www.`, path `/{username}/status/{numeric id}`, query/fragment
+dropped, id kept as a string — is claimed in `x_embeds.json`
+(mode 600; source/guild/channel/author ids, content SHA-256,
+target URL, bot message id, status/phase/generation, whether the
+bot set the suppress flag; never message text). Backfilled
+messages never start it; a fresh content edit that introduces or
+changes the target is judged again.
+
+Excluded: multiple URLs (code/angle-bracket URLs count),
+code/angle-bracket X URLs, bot/webhook/crosspost-copy messages,
+already-`SUPPRESS_EMBEDS` messages, authors without `EMBED_LINKS`
+in that channel, and `x_embed.enabled` off. Quiet scopes are not
+excluded: expansion is deterministic monitor behavior with no queue
+item, history-cache entry, or keyword-watch match, and
+`x_embed.enabled` is its switch there too. The bot
+must hold `VIEW_CHANNEL`, `READ_MESSAGE_HISTORY`, `SEND_MESSAGES`
+(threads: `SEND_MESSAGES_IN_THREADS`), `EMBED_LINKS` and
+`MANAGE_MESSAGES` after channel overwrites (threads inherit the
+parent channel's), or it does not start. Unknown permission
+metadata is fetched once over REST and otherwise fails closed.
+
+The bot posts a standalone follow-up message in the same channel
+with only `https://vxtwitter.com/{username}/status/{id}` — no
+`message_reference`, so it is not a reply and sends no reply-mention
+notification — with `allowed_mentions` `{parse: []}` and a
+deterministic nonce (`xemb-<source id>-<generation>`, so an
+unknown-outcome retry returns the same message). Card arrival on
+that post is matched by nonce when present, by known bot-message id,
+or by the unique in-flight candidate in the channel. Fluxer
+generates the card. Success is
+≥1 embed on the bot post in the send response, a later
+`MESSAGE_UPDATE`, or one REST re-fetch after
+`x_embed.wait_seconds` (default 5). Only then the monitor
+re-fetches the original, verifies author/channel/content/target
+are unchanged and still eligible, and PATCHes only
+`flags | SUPPRESS_EMBEDS (4)` — no content/embeds in the body.
+
+Failure (no/unconfirmable card, suppress rejected, edit/delete
+during processing) deletes only the bot post; the original is
+never deleted and its display is left unchanged. A suppress
+timeout/unknown outcome is judged by re-fetching the original's
+flags before deciding. While a record is in `suppressing` /
+`suppress_unknown`, a suppress flag on the original may be the
+bot's own even if `suppress_set_by_bot` is still false and even
+if the bot post has since disappeared: recovery then either
+finishes active (bot post present, flag set), retries the PATCH
+(bot post present, flag absent), or clears the possibly-ours
+flag and ends `inactive` / `bot_post_deleted` without recreating
+the bot post (bot post gone). It never judges that flag as a
+pre-existing `embeds_suppressed` exclusion. `MESSAGE_DELETE`/`MESSAGE_DELETE_BULK` of
+the original deletes the bot post; editing to a different target
+deletes the old bot post, clears only a suppress flag the bot
+itself set, and re-judges; comment-only and flag-only updates do
+not restart processing (a manual un-suppress is respected).
+Duplicate create/update events are idempotent by source id +
+generation. A recovery sweep (60 s) resumes processing records
+with no live worker and slowly re-verifies active records for
+edit/delete events missed while offline, including in quiet scopes;
+disabled scopes are not read for verification. A corrupt
+`x_embeds.json` pauses
+expansion instead of being overwritten.
+
+Standalone X bot: `x_embed_bot.py` runs the same state
+machine as a second process with `runtime_profile:
+"x-embed-only"` and `x_embed_scope: "all"` forced in code,
+separate config (`~/.config/fluxer-x-embed-bot/`, including its own
+`settings.json`) and runtime (`x-embed-bot-runtime/`: its own
+`x_embeds.json`, gateway state, lock, log and pid). It handles guild
+channels and threads: no conversation queue,
+history cache, keyword watches, `!settings`, plugins, telemetry,
+announcements, manga, reaction roles or message backfill; its only
+periodic loop is the X recovery/verify sweep. Public/announcement
+threads (10/11) are joined automatically from READY/GUILD_CREATE
+thread lists, `THREAD_CREATE`/`THREAD_LIST_SYNC`, and an
+active-threads REST sweep after READY. Private threads (12) are
+never entered proactively: it acts only when a message event
+reaches it (member added or mentioned), joining then. Archived or
+locked threads are neither joined nor expanded. `x_embed_scope`
+(`all` default / `thread` / `non-thread` / `none`, a config.json
+key, not a chat setting) partitions claims: after the standalone
+bot is live and verified, set the main bot's config to `"none"` and
+restart it, so exactly one bot claims each post. Existing active
+expansions owned by the main bot are not transferred; they
+finish under the main bot's cleanup, and a fresh edit of such a
+post during the transition can be claimed by the standalone bot,
+so switch when few thread expansions are active or clear them
+first.
+
 ## Announcements (scheduled posts)
 
 The owner configures targets locally in
@@ -494,7 +589,8 @@ hands over no secrets. Hooks (`fluxer_plugins.py`,
 plugins/README.md is the contract):
 
 - `on_message(msg, ctx) -> bool | None`: `False` drops the message
-  before classification/watches/commands. Anything else lets the
+  before classification/watches/commands/X link expansion.
+  Anything else lets the
   normal rules decide — a plugin can only veto/filter, never force
   queueing or grant owner powers.
 - `on_queue(item, ctx) -> item | None`: `None` vetoes queueing

@@ -41,6 +41,8 @@ HASH_GLOBS = [
     # muse-fluxer itself: code, prompts, persona, docs that steer
     # future agents, reaction-role panels, local plugins.
     ("pkg", "monitor.py", "critical"),
+    ("pkg", "x_embed_bot.py", "critical"),
+    ("pkg", "watchdog*.sh", "critical"),
     ("pkg", "fluxer_*.py", "critical"),
     ("pkg", "bin/*.py", "critical"),
     ("pkg", "bin/*.sh", "critical"),
@@ -58,6 +60,10 @@ HASH_GLOBS = [
     ("config", "announcements.json", "critical"),
     ("config", "manga.json", "critical"),
     ("config", "config.json", "critical"),
+    # Dedicated X-link expansion bot configuration (same treatment:
+    # hashes only, token metadata below).
+    ("xconfig", "settings.json", "critical"),
+    ("xconfig", "config.json", "critical"),
     # Muse automation surface: hook scripts/definitions and
     # recurring cron definitions. A new file here is persistence.
     ("home", "hooks/scripts/*.sh", "critical"),
@@ -86,6 +92,7 @@ HASH_GLOBS = [
 # Secret files: metadata only, contents never opened.
 META_GLOBS = [
     ("config", "bot_token", "critical"),
+    ("xconfig", "bot_token", "critical"),
     ("home", ".ssh/*", "critical"),
 ]
 
@@ -111,7 +118,11 @@ def default_paths(home=None, pkg=None, config=None):
     config = config or os.environ.get(
         "MUSE_FLUXER_CONFIG_DIR",
         os.path.join(home, ".config", "muse-fluxer"))
-    return {"home": home, "pkg": pkg, "config": config}
+    xconfig = os.environ.get(
+        "FLUXER_X_EMBED_BOT_CONFIG_DIR",
+        os.path.join(home, ".config", "fluxer-x-embed-bot"))
+    return {"home": home, "pkg": pkg, "config": config,
+            "xconfig": xconfig}
 
 
 def _display_path(paths, root_key, full):
@@ -120,7 +131,8 @@ def _display_path(paths, root_key, full):
     root = paths[root_key]
     rel = os.path.relpath(full, root)
     prefix = {"home": "~/", "pkg": "~/muse-fluxer/",
-              "config": "~/.config/muse-fluxer/"}[root_key]
+              "config": "~/.config/muse-fluxer/",
+              "xconfig": "~/.config/fluxer-x-embed-bot/"}[root_key]
     return prefix + rel
 
 

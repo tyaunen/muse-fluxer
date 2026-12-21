@@ -238,6 +238,51 @@ What works:
   so renames don't break them. The bot needs `MANAGE_ROLES` with a
   role higher than every bound role.
 
+- X link expansion: a guild message whose only URL is one
+  X/Twitter status link (`x.com`/`twitter.com`, optionally `www.`;
+  comments around it are fine) gets a standalone follow-up message
+  in the same channel containing only the matching `vxtwitter.com`
+  link (not a reply, so no reply-mention notification). Fluxer
+  generates the card — no custom embed, no media
+  repost, no other service. Only after a card is confirmed (send
+  response, `MESSAGE_UPDATE`, or one REST re-fetch after
+  `x_embed.wait_seconds`, default 5) does the monitor suppress the
+  original card with a flags-only PATCH (`SUPPRESS_EMBEDS` OR-ed
+  in); the original text and URL stay. No card, a rejected/unknown
+  suppress, or an edit/delete during processing deletes only the
+  bot post and leaves the original unchanged (a suppress timeout is
+  judged by re-fetching the original first; if the bot post
+  disappears while the suppress outcome is unsettled, recovery
+  clears the possibly-bot-set flag and ends inactive instead of
+  leaving the original suppressed with no card beside it).
+  Multiple URLs,
+  code/angle-bracket URLs, bot/webhook posts, already-suppressed
+  posts, authors without `EMBED_LINKS`, and `x_embed.enabled` off
+  never expand. Quiet scopes still expand: this deterministic path
+  queues nothing and enters no history or keyword watch, so quiet
+  keeps the worker from seeing the channel while the card utility
+  keeps working. Editing to a different target
+  deletes the old bot post, clears only the flag the bot set, and
+  re-judges; deleting the original deletes the bot post; a
+  comment-only or flag-only update does not restart it. The bot
+  needs `VIEW_CHANNEL`, `READ_MESSAGE_HISTORY`, `SEND_MESSAGES`
+  (threads: `SEND_MESSAGES_IN_THREADS`), `EMBED_LINKS` and
+  `MANAGE_MESSAGES` in the channel (overwrites included), or it
+  does not start. The original→bot mapping persists in
+  `x_embeds.json` (mode 600, content hashes only) for duplicate
+  prevention, edit/delete cleanup and restart recovery.
+  An optional standalone bot (`x_embed_bot.py`, separate
+  application/token/config/runtime) runs only this expansion in
+  guild channels and threads: it auto-joins public
+  and announcement threads, acts in private threads only when an
+  event reaches it (added as a member or mentioned), and has no
+  conversation queue, history cache, watches, `!settings`, plugins
+  or telemetry. Config `x_embed_scope` partitions claims between
+  bots (`all` / `thread` / `non-thread` / `none`); the standalone
+  bot is always `all`, and the main bot is switched to `none`
+  once the standalone bot is live so the two never claim the same
+  post. See SETUP.md.
+
 - Announcements: owner-configured scheduled posts. Targets in
   `~/.config/muse-fluxer/announcements.json` (mode 600) fix the
   guild/channel, exact prefix, and daily cap; a scheduled Muse job
@@ -335,15 +380,18 @@ invite link, register the wake hook, start `./watchdog.sh`.
 | Path | What |
 | --- | --- |
 | `monitor.py` | Gateway + queue + outbox sender |
+| `x_embed_bot.py` | Standalone X link expansion bot |
 | `bin/connect-fluxer.py` | Validate/save token, print invite URL |
+| `bin/connect-x-embed-bot.py` | Connect the standalone X bot, print invite URL |
+| `bin/doctor-x-embed-bot.py` | Standalone X bot health checks |
+| `watchdog-x-embed-bot.sh` | Start the standalone X bot if it isn't running |
+| `hooks/x-embed-bot-watch.sh` | Muse alert hook (standalone X bot health) |
 | `bin/outbox-append.py` | Worker-side outbox append (flock) |
 | `bin/doctor.py` | Health checks (OK / PROBLEM lines) |
 | `bin/install.sh` | .venv + websockets + config dir |
 | `hooks/mention-watch.sh` | Muse wake hook (reply worker) |
 | `hooks/watch-due.sh` | Muse wake hook (web watch checker) |
 | `hooks/manga-due.sh` | Muse wake hook (manga update checker) |
-| `hooks/persona-candidates-watch.sh` | Muse wake hook (persona-candidate review) |
-| `hooks/audit-hook.sh` | Muse alert hook (integrity audit, MAIN chat) |
 | `hooks/main-relay-watch.sh` | Muse wake hook (main-chat relay) |
 | `hooks/watchdog-hook.sh` | Muse alert hook (monitor health, MAIN chat) |
 | `plugins/` | Local plugins (off by default; see plugins/README.md) |
@@ -361,6 +409,7 @@ invite link, register the wake hook, start `./watchdog.sh`.
 | `fluxer_reaction_roles.py` | Reaction-role panels (validation, diff) |
 | `bin/reaction-roles.py` | Reaction-role panel CLI (list/add/remove) |
 | `fluxer_announcements.py` | Announcement target/queue validation |
+| `fluxer_x_embeds.py` | X URL judgement, permission computation, expansion store validation |
 | `bin/announce.py` | Announcement enqueue/status/history CLI |
 | `fluxer_manga.py` | Manga config/registry validation, reports, notifications |
 | `bin/manga.py` | Manga list/status/verify/remove CLI |
@@ -378,10 +427,15 @@ invite link, register the wake hook, start `./watchdog.sh`.
 | `persona.md` | Persona template sent with each wake — customize it |
 | `tests/` | Unit tests (no network): `python3 -m unittest discover -s tests` |
 
-Runtime state (queue, outbox, nonces, owner_items, proactive,
+The standalone X bot keeps its secrets/settings in
+`~/.config/fluxer-x-embed-bot/` and its runtime state
+(`x_embeds.json`, gateway state, log, pid) in
+`x-embed-bot-runtime/` (gitignored), fully separate from the main
+bot. Runtime state (queue, outbox, nonces, owner_items, proactive,
 main_relay, telemetry, update_notice, update_request, state,
 watches, watch_due, watch_results, reaction_roles,
-announcement_outbox, manga_watches, manga_due, persona_candidates,
+announcement_outbox, manga_watches, manga_due, x_embeds,
+persona_candidates,
 audit_baseline,
 audit_state, audit.log, audit_backups/, log, pid,
 downloaded `media/`, worker-made `generated/`) lives in the

@@ -153,6 +153,16 @@ re-validates target, channel guild, quiet setting, duplicates, and
 secret/never_share before sending the fixed prefix + URL. This is the
 scheduled-post surface; it grants no arbitrary channel/text posting.
 
+X link expansion: a guild message whose only URL is one X/Twitter
+status link gets a standalone follow-up message containing only the
+matching vxTwitter link. Fluxer generates the card; only after a card is confirmed does
+the monitor set SUPPRESS_EMBEDS on the original (flags-only PATCH).
+Failure, edit or deletion rolls the bot post back / cleans it up.
+The original->bot mapping persists in x_embeds.json (mode 600,
+content hashes only, never message text). Quiet scopes still
+expand (no queue/worker/history/watch involvement); only
+`x_embed.enabled` off stops it. See fluxer_x_embeds.py.
+
 File protocol (all in the package dir, guarded by flock on reply.lock):
   reply_queue.json   monitor -> worker   open items awaiting an answer
   item_nonces.json   monitor -> hook     per-item reply_nonce (mode 600)
@@ -231,6 +241,12 @@ MANGA_STORE_PATH = os.path.join(PKG_DIR, "manga_watches.json")
 # personality review; never writes SOUL.md/persona.md by itself.
 PERSONA_CANDIDATES_PATH = os.path.join(
     PKG_DIR, "persona_candidates.json")
+# X link expansion mapping (mode 600; hashes/ids/target URL only).
+X_EMBEDS_PATH = os.path.join(PKG_DIR, "x_embeds.json")
+X_EMBED_TICK_SECS = 60          # recovery/cleanup sweep interval
+X_EMBED_RECOVERY_AGE_SECS = 30  # processing record with no live worker
+X_EMBED_VERIFY_SECS = 24 * 3600  # active record re-check interval
+X_EMBED_VERIFY_PER_TICK = 5     # bounded REST reconcile per sweep
 MANGA_DUE_PATH = os.path.join(PKG_DIR, "manga_due.json")
 MANGA_TICK_SECS = 5
 MEDIA_DIR = os.path.join(PKG_DIR, "media")
@@ -415,6 +431,15 @@ PLUGIN_HOLD_RETRY_SECS = 60        # re-ask on_send after a hold
 # Fluxer permission bits (docs.fluxer.com/http-api/permissions/).
 PERM_ADMINISTRATOR = 1 << 3
 PERM_MANAGE_GUILD = 1 << 5
+PERM_VIEW_CHANNEL = 1 << 10
+PERM_SEND_MESSAGES = 1 << 11
+PERM_MANAGE_MESSAGES = 1 << 13
+PERM_EMBED_LINKS = 1 << 14
+PERM_READ_MESSAGE_HISTORY = 1 << 16
+PERM_SEND_MESSAGES_IN_THREADS = 1 << 38
+MESSAGE_FLAG_CROSSPOSTED = 1 << 0
+MESSAGE_FLAG_IS_CROSSPOST = 1 << 1
+MESSAGE_FLAG_SUPPRESS_EMBEDS = 1 << 2
 
 try:
     import fluxer_settings as fsettings
@@ -445,6 +470,7 @@ frroles = _load_sibling("fluxer_reaction_roles")
 fann = _load_sibling("fluxer_announcements")
 fmanga = _load_sibling("fluxer_manga")
 fcandidates = _load_sibling("fluxer_persona_candidates")
+fxembeds = _load_sibling("fluxer_x_embeds")
 VERSION = fupdate.CURRENT_VERSION
 
 
@@ -476,6 +502,14 @@ def log(msg):
             print(line, file=sys.stderr, flush=True)
 
 
+def set_log_path(path):
+    """Point this process's log() at another file.  The X-embed-only
+    bot runs as a second process from the same package and must not
+    write into the main bot's monitor.log."""
+    global LOG_PATH
+    LOG_PATH = path
+
+
 def _stderr_is_log():
     try:
         err = os.fstat(2)
@@ -490,10 +524,14 @@ _TOKEN = [None]  # set once at startup, for log scrubbing
 
 # ------------------------------------------------------------ file helpers
 class FileLock:
-    """Exclusive flock on reply.lock; serializes queue/outbox/state IO."""
+    """Exclusive flock on reply.lock; serializes queue/outbox/state IO.
+    An explicit path keeps a second bot process on its own lock."""
+
+    def __init__(self, path=None):
+        self._path = path
 
     def __enter__(self):
-        self._f = open(LOCK_PATH, "a+")
+        self._f = open(self._path or LOCK_PATH, "a+")
         fcntl.flock(self._f, fcntl.LOCK_EX)
         return self
 
@@ -651,15 +689,20 @@ class FluxerAPI:
                 return e.code, None
 
     def send_message(self, channel_id, content, reply_to_message_id,
-                     nonce, allowed_users=None, files=None):
+                     nonce, allowed_users=None, files=None,
+                     suppress_reply_mention=False):
         # Only named users may be pinged (a fire pings its requester);
         # role/@everyone/@here mentions never parse. Per the docs,
         # `parse` must not be sent together with `users`/`roles`, and
         # sending `users` without `parse` allows no parse values.
+        # `replied_user` defaults to true in Fluxer, so a reply that
+        # must not notify the original author says so explicitly.
         if allowed_users:
             allowed = {"users": [str(u) for u in allowed_users]}
         else:
             allowed = {"parse": []}
+        if suppress_reply_mention:
+            allowed["replied_user"] = False
         body = {"content": content, "nonce": nonce,
                 "allowed_mentions": allowed}
         if reply_to_message_id:
@@ -695,6 +738,37 @@ class FluxerAPI:
             "PUT", "/channels/%s/messages/%s/reactions/%s/@me" % (
                 channel_id, message_id,
                 urllib.parse.quote(emoji, safe="")),
+            None, timeout=15)
+
+    # X link expansion endpoints, verified against
+    # docs.fluxer.com/http-api/messages/ and .../guild-members/
+    # (2026-12-21): get/modify/delete one message and get one guild
+    # member all accept a bot token.  Modify is used flags-only:
+    # another member's message may only have SUPPRESS_EMBEDS (and
+    # attachment title/alt text) changed, with MANAGE_MESSAGES.
+    def get_message(self, channel_id, message_id):
+        return self.request(
+            "GET", "/channels/%s/messages/%s" % (
+                channel_id, message_id), None, timeout=15)
+
+    def modify_message_flags(self, channel_id, message_id, flags):
+        return self.request(
+            "PATCH", "/channels/%s/messages/%s" % (
+                channel_id, message_id),
+            {"flags": int(flags)}, timeout=15)
+
+    def delete_message(self, channel_id, message_id):
+        return self.request(
+            "DELETE", "/channels/%s/messages/%s" % (
+                channel_id, message_id), None, timeout=15)
+
+    def list_guild_roles(self, guild_id):
+        return self.request(
+            "GET", "/guilds/%s/roles" % guild_id, None, timeout=15)
+
+    def get_guild_member(self, guild_id, user_id):
+        return self.request(
+            "GET", "/guilds/%s/members/%s" % (guild_id, user_id),
             None, timeout=15)
 
     # Reaction-role endpoints, verified against docs.fluxer.com
@@ -1239,8 +1313,8 @@ def classify_message(msg, bot_id, owner_id, follow_up=False,
       - DM (channel_type 1): the owner always; anyone else only when
         who.dm is anyone (the item is then NOT an owner DM and does
         not wake alone)
-      - guild/group/thread: quiet suppresses everything there, owner
-        included (quiet means quiet; the owner unquiets via DM);
+      - guild/group/thread: quiet suppresses all queueing there,
+        owner included (the owner unquiets via DM);
         who.server owner-only suppresses everyone but the owner;
         otherwise queue on mention / role mention (a guild role the
         bot holds; the @everyone role, whose id is the guild id,
@@ -3110,10 +3184,10 @@ def admin_quieter_error(changes, item, store):
     """None when every change only makes the bot quieter in the
     admin's own guild, else a refusal line. Allowed: quiet on,
     who.server owner-only, follow_up_seconds down (vs the effective
-    value at that scope), media.enabled off — at guild:<item guild>,
-    category:<item category> or channel:<item channel> only. Unset
-    is never quieter (it could loosen), and nothing else is
-    allowed."""
+    value at that scope), media.enabled off, x_embed.enabled off —
+    at guild:<item guild>, category:<item category> or
+    channel:<item channel> only. Unset is never quieter (it could
+    loosen), and nothing else is allowed."""
     guild_scope = "guild:%s" % item.get("guild_id")
     category_scope = "category:%s" % item.get("category_id")
     channel_scope = "channel:%s" % item.get("channel_id")
@@ -3132,6 +3206,8 @@ def admin_quieter_error(changes, item, store):
             continue
         if key == "media.enabled" and value is False:
             continue
+        if key == "x_embed.enabled" and value is False:
+            continue
         if key == "follow_up_seconds":
             eff = fsettings.effective(
                 store, guild_id=item.get("guild_id"),
@@ -3146,7 +3222,7 @@ def admin_quieter_error(changes, item, store):
                     "window")
         return ("a server admin can only make the bot quieter here "
                 "(quiet on, owner-only, shorter follow-up, media "
-                "off)")
+                "off, x_embed off)")
     return None
 
 
@@ -3352,6 +3428,33 @@ class Monitor:
         self.token = token
         self.owner_id = str(config.get("owner_id") or "")
         self.bot_id = str(config.get("bot_id") or "")
+        # Runtime profile: "full" is the conversational bot;
+        # "x-embed-only" is the standalone thread X-link expansion
+        # bot (x_embed_bot.py) sharing this state machine but with
+        # its own config/runtime dirs and no queue/history/plugins/
+        # telemetry.  x_embed_scope partitions expansion between
+        # the two bots so both never claim the same post: "all"
+        # (default), "thread" (channel types 10/11/12 only),
+        # "non-thread" (everything else), or "none" (never claim;
+        # existing records still clean up on edit/delete).
+        self.runtime_profile = config.get("runtime_profile") or "full"
+        self.x_embed_only = self.runtime_profile == "x-embed-only"
+        scope = config.get("x_embed_scope") or "all"
+        self.x_embed_scope = scope if scope in (
+            "all", "thread", "non-thread", "none") else "all"
+        self.runtime_dir = os.path.expanduser(
+            config["runtime_dir"]) if config.get("runtime_dir") \
+            else None
+        self.config_dir = os.path.expanduser(
+            config["config_dir"]) if config.get("config_dir") \
+            else CONFIG_DIR
+        # Explicit settings path (dedicated bot) is pinned; the main
+        # bot keeps resolving fsettings.settings_path() dynamically
+        # so MUSE_FLUXER_SETTINGS_PATH overrides keep working.
+        self._settings_path = os.path.expanduser(
+            config["settings_path"]) if config.get("settings_path") \
+            else (os.path.join(self.config_dir, "settings.json")
+                  if config.get("config_dir") else None)
         self.api = FluxerAPI(config.get("instance") or DEFAULT_INSTANCE,
                              token)
         self.stop = threading.Event()
@@ -3362,7 +3465,8 @@ class Monitor:
         # top-up) never crosses it, so quiet-era posts cannot
         # enter a later item's context after unquieting. Persisted
         # in state.json (throttled) so a restart keeps the line.
-        state = read_json(STATE_PATH, {})
+        state = read_json(
+            self._runtime_path("STATE_PATH", "state.json"), {})
         cutoffs = state.get("quiet_history_cutoff") \
             if isinstance(state, dict) else None
         self._quiet_cutoff = {
@@ -3401,6 +3505,25 @@ class Monitor:
         self._channel_lock = threading.Lock()
         self._channel_refresh_lock = threading.Lock()
         self._channels_checked_at = {}  # guild id -> epoch
+        # Channel metadata for permission computation (X link
+        # expansion): channel id -> {guild_id, type, parent_id,
+        # permission_overwrites (list, or None when unknown)}.
+        # Threads record their parent and inherit its overwrites.
+        self.channel_meta = {}
+        # X link expansion: per-source locks serialize workers for
+        # one original message; the condition carries embed-arrival
+        # and edit/delete invalidation signals to a waiting worker.
+        # The id index mirrors x_embeds.json so gateway update/delete
+        # events for unrelated messages stay cheap.
+        self._x_embed_lock = threading.RLock()
+        self._x_embed_cond = threading.Condition(self._x_embed_lock)
+        self._x_embed_live = {}
+        self._x_embed_source_locks = {}
+        self._x_embed_source_ids = set()
+        self._x_embed_bot_to_source = {}
+        self._x_embed_index_loaded = False
+        self._x_embed_last_tick = 0.0
+        self._x_embed_tick_thread = None
         # Presence (Phase 5): the live gateway socket/loop, and the
         # status text last published on it (None = nothing sent).
         self._gateway_ws = None
@@ -3430,17 +3553,19 @@ class Monitor:
         self._proactive_cache_key = None
         # Ops (Phase 6): plugins, telemetry, update check.
         self.plugins = fplugins.PluginManager(
-            PLUGINS_DIR, log_fn=log,
+            self._runtime_path("PLUGINS_DIR", "plugins"), log_fn=log,
             enabled_fn=lambda: bool(
-                self.effective_settings()["plugins.enabled"]),
+                not self.x_embed_only
+                and self.effective_settings()["plugins.enabled"]),
             on_error=lambda _name: self.telemetry.record_error(
                 "plugin-error"))
         self.telemetry = ftelemetry.Recorder(
-            TELEMETRY_PATH,
+            self._runtime_path("TELEMETRY_PATH", "telemetry.json"),
             enabled_fn=lambda: bool(
-                self.effective_settings()["telemetry.enabled"]),
-            endpoint_fn=lambda: self.config.get(
-                "telemetry_endpoint"),
+                not self.x_embed_only
+                and self.effective_settings()["telemetry.enabled"]),
+            endpoint_fn=lambda: None if self.x_embed_only
+            else self.config.get("telemetry_endpoint"),
             log_fn=log, version=VERSION)
         self._ops_last = 0.0
         self._update_thread = None
@@ -3464,11 +3589,27 @@ class Monitor:
         self._manga_last = 0.0
         self._manga_thread = None
 
+    def _runtime_path(self, global_name, filename):
+        """Runtime state path: under runtime_dir when configured
+        (the X-embed-only bot), else the package-dir global (the
+        main bot; tests monkeypatch those globals)."""
+        if self.runtime_dir:
+            return os.path.join(self.runtime_dir, filename)
+        return globals()[global_name]
+
+    @property
+    def settings_path(self):
+        return self._settings_path or fsettings.settings_path()
+
+    @settings_path.setter
+    def settings_path(self, value):
+        self._settings_path = value
+
     # -- settings -----------------------------------------------------
     def settings_store(self):
         """settings.json via an mtime cache; a CLI/hand edit is
         picked up on the next message/outbox pass."""
-        path = fsettings.settings_path()
+        path = self.settings_path
         try:
             st = os.stat(path)
             key = (path, st.st_mtime_ns, st.st_size)
@@ -3477,7 +3618,7 @@ class Monitor:
         if self._settings_cache_key == key \
                 and self._settings_cache is not None:
             return self._settings_cache
-        store = fsettings.load_store()
+        store = fsettings.load_store(path)
         self._settings_cache_key, self._settings_cache = key, store
         return store
 
@@ -3494,6 +3635,56 @@ class Monitor:
             category_id=category_id)
 
     # -- threads / forum posts ---------------------------------------
+    def _note_channel_meta(self, data, deleted=False, guild_id=None):
+        """Record channel type/parent/permission overwrites.
+
+        A payload without ``permission_overwrites`` leaves any known
+        overwrites in place (partial objects must not turn known
+        permissions back into unknown ones); a payload with the key
+        replaces them, including with an empty list.
+        """
+        if not isinstance(data, dict) or not data.get("id"):
+            return
+        channel_id = str(data["id"])
+        with self._channel_lock:
+            if deleted:
+                self.channel_meta.pop(channel_id, None)
+                return
+            old = self.channel_meta.pop(channel_id, {})
+            overwrites = old.get("permission_overwrites")
+            if "permission_overwrites" in data:
+                raw = data.get("permission_overwrites")
+                overwrites = [dict(item) for item in raw
+                              if isinstance(item, dict)] \
+                    if isinstance(raw, list) else None
+            thread_meta = data.get("thread_metadata") \
+                if isinstance(data.get("thread_metadata"), dict) \
+                else {}
+            self.channel_meta[channel_id] = {
+                "guild_id": str(data.get("guild_id") or guild_id
+                                or old.get("guild_id") or "") or None,
+                "type": data.get("type")
+                if isinstance(data.get("type"), int)
+                else old.get("type"),
+                "parent_id": str(data["parent_id"])
+                if data.get("parent_id")
+                else old.get("parent_id"),
+                "permission_overwrites": overwrites,
+                "archived": thread_meta.get("archived")
+                if isinstance(thread_meta.get("archived"), bool)
+                else old.get("archived"),
+                "locked": thread_meta.get("locked")
+                if isinstance(thread_meta.get("locked"), bool)
+                else old.get("locked"),
+            }
+            while len(self.channel_meta) > 2000:
+                self.channel_meta.pop(next(iter(self.channel_meta)))
+
+    def channel_meta_for(self, channel_id):
+        with self._channel_lock:
+            meta = self.channel_meta.get(str(channel_id or ""))
+            return dict(meta) if isinstance(meta, dict) else None
+
     def note_thread(self, data, deleted=False):
         """Record a thread object (THREAD_CREATE/UPDATE, a guild
         ready object's threads array, an active-threads listing):
@@ -3513,6 +3704,7 @@ class Monitor:
                 while len(self.thread_parents) > 500:
                     self.thread_parents.pop(
                         next(iter(self.thread_parents)))
+        self._note_channel_meta(data, deleted=deleted)
 
     def thread_parent(self, channel_id, fetch=False):
         """Parent channel id of a thread, or None. With fetch=True
@@ -3546,6 +3738,8 @@ class Monitor:
             self.note_thread(data, deleted=deleted)
             return
         channel_id = str(data["id"])
+        self._note_channel_meta(data, deleted=deleted,
+                                guild_id=guild_id)
         with self._channel_lock:
             if deleted:
                 self.channel_categories.pop(channel_id, None)
@@ -3680,8 +3874,8 @@ class Monitor:
 
     def _save_settings(self, store):
         """Persist + refresh cache. Caller holds SettingsLock."""
-        fsettings.save_store(store)
-        path = fsettings.settings_path()
+        fsettings.save_store(store, self.settings_path)
+        path = self.settings_path
         try:
             st = os.stat(path)
             self._settings_cache_key = (path, st.st_mtime_ns,
@@ -3718,6 +3912,8 @@ class Monitor:
         entry = self.guilds.get(guild_id) or {}
         if owner:
             entry["owner_id"] = str(owner)
+        if isinstance(props.get("mfa_level"), int):
+            entry["mfa_level"] = props["mfa_level"]
         if roles:
             entry["roles"] = roles
         for member in data.get("members") or []:
@@ -3774,11 +3970,12 @@ class Monitor:
         roles = entry.get("bot_role_ids")
         return set(roles) if isinstance(roles, (set, list)) else None
 
-    def _refresh_bot_roles(self, guild_id, now=None):
+    def _refresh_bot_roles(self, guild_id, now=None, force=False):
         """Fetch the bot's guild member over REST when its roles
         are unknown (the gateway member list is partial). A failed
-        fetch is retried at most every 5 minutes; a known set is
-        kept current by GUILD_MEMBER_UPDATE instead."""
+        fetch is retried at most every 5 minutes unless forced by a
+        permission check that cannot proceed without the answer; a
+        known set is kept current by GUILD_MEMBER_UPDATE instead."""
         guild_id = str(guild_id or "")
         if not guild_id or self.bot_role_ids(guild_id) is not None:
             return
@@ -3787,7 +3984,8 @@ class Monitor:
             entry = self.guilds.setdefault(guild_id, {})
             if entry.get("bot_role_ids") is not None:
                 return
-            if now - (entry.get("bot_roles_checked_at") or 0) < 300:
+            if not force and now - (
+                    entry.get("bot_roles_checked_at") or 0) < 300:
                 return
             entry["bot_roles_checked_at"] = now
             try:
@@ -3873,6 +4071,1510 @@ class Monitor:
                 item.get("author_role_ids")):
             return "admin"
         return "other"
+
+    # -- X link expansion (vxTwitter) --------------------------------
+    # Deterministic, no LLM: a lone X/Twitter status URL in a guild
+    # message gets a standalone follow-up with only the vxTwitter
+    # URL (not a reply).  Fluxer makes
+    # the card; the original is suppressed (flags-only PATCH) only
+    # after that card is confirmed.  Every failure path deletes only
+    # the bot post and leaves the original alone.  Records persist in
+    # x_embeds.json so edit/delete cleanup and duplicate prevention
+    # survive restarts; message text itself is never stored, only a
+    # SHA-256 hash plus ids and the target URL.
+    def _x_embed_index_locked(self, store):
+        posts = store.get("posts") or {}
+        self._x_embed_source_ids = set(posts)
+        self._x_embed_bot_to_source = {
+            record["bot_message_id"]: source_id
+            for source_id, record in posts.items()
+            if record.get("bot_message_id")}
+        self._x_embed_index_loaded = True
+
+    def _x_embed_read_store_locked(self):
+        """(store, error).  A corrupt store is an error, never an
+        excuse to overwrite it with an empty one and orphan posts."""
+        try:
+            with open(self._runtime_path(
+                    "X_EMBEDS_PATH", "x_embeds.json"),
+                    encoding="utf-8") as f:
+                raw = json.load(f)
+        except FileNotFoundError:
+            store = {"version": 1, "posts": {}}
+            self._x_embed_index_locked(store)
+            return store, False
+        except (OSError, ValueError) as e:
+            if not getattr(self, "_x_embed_store_error_logged", False):
+                self._x_embed_store_error_logged = True
+                log("x-embed: store unreadable (%s); expansion "
+                    "paused until it is fixed" % type(e).__name__)
+            return {"version": 1, "posts": {}}, True
+        if not isinstance(raw, dict) \
+                or raw.get("version") not in (None, 1) \
+                or not isinstance(raw.get("posts"), dict):
+            if not getattr(self, "_x_embed_store_error_logged", False):
+                self._x_embed_store_error_logged = True
+                log("x-embed: store has an unexpected shape; "
+                    "expansion paused until it is fixed")
+            return {"version": 1, "posts": {}}, True
+        store = fxembeds.clean_store(raw)
+        if len(store["posts"]) != len(raw["posts"]):
+            if not getattr(self, "_x_embed_store_error_logged", False):
+                self._x_embed_store_error_logged = True
+                log("x-embed: store contains malformed record(s); "
+                    "expansion paused until it is fixed")
+            return store, True
+        self._x_embed_store_error_logged = False
+        self._x_embed_index_locked(store)
+        return store, False
+
+    def _x_embed_write_store_locked(self, store):
+        fxembeds.prune_store(store, time.time())
+        store = fxembeds.clean_store(store)
+        with FileLock(self._runtime_path(
+                "LOCK_PATH", "reply.lock")):
+            write_json_atomic(
+                self._runtime_path("X_EMBEDS_PATH", "x_embeds.json"),
+                store, 0o600)
+        self._x_embed_index_locked(store)
+        return store
+
+    def _x_embed_record(self, source_id):
+        with self._x_embed_lock:
+            store, error = self._x_embed_read_store_locked()
+            if error:
+                return None, True
+            record = store["posts"].get(str(source_id))
+            return (dict(record) if record else None), False
+
+    def _x_embed_save_record(self, record):
+        with self._x_embed_lock:
+            store, error = self._x_embed_read_store_locked()
+            if error:
+                return None
+            record = dict(record)
+            record["updated_at"] = time.time()
+            store["posts"][record["source_id"]] = record
+            store = self._x_embed_write_store_locked(store)
+            saved = store["posts"].get(record["source_id"])
+            return dict(saved) if saved else None
+
+    def _x_embed_remove_record(self, source_id):
+        with self._x_embed_lock:
+            store, error = self._x_embed_read_store_locked()
+            if error:
+                return False
+            if store["posts"].pop(str(source_id), None) is None:
+                return True
+            self._x_embed_write_store_locked(store)
+            return True
+
+    def _x_embed_ensure_index(self):
+        with self._x_embed_lock:
+            if not self._x_embed_index_loaded:
+                self._x_embed_read_store_locked()
+
+    def _x_embed_acquire_source(self, source_id):
+        source_id = str(source_id)
+        with self._x_embed_lock:
+            entry = self._x_embed_source_locks.get(source_id)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                self._x_embed_source_locks[source_id] = entry
+            entry[1] += 1
+            return entry[0]
+
+    def _x_embed_release_source(self, source_id):
+        source_id = str(source_id)
+        with self._x_embed_lock:
+            entry = self._x_embed_source_locks.get(source_id)
+            if entry is None:
+                return
+            entry[1] -= 1
+            if entry[1] <= 0:
+                self._x_embed_source_locks.pop(source_id, None)
+
+    def _x_embed_signal(self, source_id, **updates):
+        with self._x_embed_cond:
+            live = self._x_embed_live.setdefault(str(source_id), {})
+            live.update(updates)
+            self._x_embed_cond.notify_all()
+            return dict(live)
+
+    def _x_embed_live_get(self, source_id):
+        with self._x_embed_lock:
+            return dict(self._x_embed_live.get(str(source_id)) or {})
+
+    def _x_embed_spawn(self, source_id, fn, *args):
+        source_id = str(source_id)
+
+        def run():
+            lock = self._x_embed_acquire_source(source_id)
+            with lock:
+                self._x_embed_signal(source_id, worker_active=True)
+                try:
+                    fn(source_id, *args)
+                except Exception as e:
+                    log("x-embed: worker for source %s failed (%s)"
+                        % (source_id, type(e).__name__))
+                finally:
+                    self._x_embed_signal(source_id,
+                                         worker_active=False)
+                    self._x_embed_release_source(source_id)
+
+        threading.Thread(target=run, name="x-embed",
+                         daemon=True).start()
+
+    def _x_embed_snapshot(self, data, channel_type=None,
+                          parent_id=None, category_id=None,
+                          received_at=None):
+        if not isinstance(data, dict):
+            return None
+        author = data.get("author") or {}
+        channel_id = str(data.get("channel_id") or "")
+        if channel_type is None:
+            channel_type = data.get("channel_type")
+        if channel_type is None:
+            meta = self.channel_meta_for(channel_id)
+            channel_type = meta.get("type") if meta else None
+        if parent_id is None:
+            parent_id = data.get("parent_id")
+        if parent_id is None and channel_type in THREAD_CHANNEL_TYPES:
+            parent_id = self.thread_parent(channel_id)
+            if parent_id is None:
+                meta = self.channel_meta_for(channel_id)
+                parent_id = meta.get("parent_id") if meta else None
+        member = data.get("member") \
+            if isinstance(data.get("member"), dict) else None
+        role_ids = None
+        if member is not None and isinstance(member.get("roles"), list):
+            role_ids = [str(role_id) for role_id in member["roles"]
+                        if fxembeds.is_snowflake(role_id)]
+        content = data.get("content")
+        if not isinstance(content, str):
+            content = ""
+        flags = data.get("flags")
+        return {
+            "source_id": str(data.get("id") or ""),
+            "guild_id": str(data["guild_id"])
+            if data.get("guild_id") else None,
+            "channel_id": channel_id,
+            "channel_type": channel_type,
+            "parent_id": str(parent_id) if parent_id else None,
+            "category_id": str(category_id) if category_id else None,
+            "author_id": str(author.get("id") or ""),
+            "author_bot": bool(author.get("bot")),
+            "webhook_id": str(data["webhook_id"])
+            if data.get("webhook_id") else None,
+            "type": data.get("type", 0),
+            "flags": flags if isinstance(flags, int)
+            and not isinstance(flags, bool) and flags >= 0 else 0,
+            "content": content,
+            "content_hash": fxembeds.content_hash(content),
+            "target": fxembeds.single_x_target(content),
+            "author_role_ids": role_ids,
+            "edited_timestamp": data.get("edited_timestamp"),
+            "received_at": received_at or time.time(),
+            "backfilled": bool(data.get("backfilled")),
+        }
+
+    def _x_embed_settings(self, snapshot):
+        category_id = snapshot.get("category_id")
+        if category_id is None and snapshot.get("guild_id"):
+            category_id = self._ensure_channel_category(
+                snapshot["guild_id"], snapshot["channel_id"],
+                parent_channel_id=snapshot.get("parent_id"))
+            snapshot["category_id"] = category_id
+        return self.effective_settings(
+            guild_id=snapshot.get("guild_id"),
+            channel_id=snapshot.get("channel_id"),
+            parent_channel_id=snapshot.get("parent_id"),
+            category_id=category_id)
+
+    def _x_embed_basic_reason(self, snapshot, eff,
+                              ignore_suppress=False):
+        if not snapshot.get("guild_id") \
+                or snapshot.get("channel_type") not in \
+                fxembeds.GUILD_MESSAGE_CHANNEL_TYPES:
+            return "not_a_guild_message"
+        if snapshot.get("author_bot") or snapshot.get("webhook_id") \
+                or snapshot.get("author_id") == self.bot_id:
+            return "bot_or_webhook"
+        if snapshot.get("type") not in (0, 19):
+            return "message_type"
+        if snapshot.get("flags", 0) & MESSAGE_FLAG_IS_CROSSPOST:
+            return "crosspost_copy"
+        if not ignore_suppress and snapshot.get("flags", 0) \
+                & MESSAGE_FLAG_SUPPRESS_EMBEDS:
+            return "embeds_suppressed"
+        if not snapshot.get("target"):
+            return "no_single_x_url"
+        # Scope partition between the main bot and the X-embed-only
+        # bot: exactly one of them may claim a post.
+        if self.x_embed_scope == "none":
+            return "x_embed_scope_none"
+        is_thread = snapshot.get("channel_type") \
+            in THREAD_CHANNEL_TYPES
+        if self.x_embed_scope == "thread" and not is_thread:
+            return "x_embed_scope_thread_only"
+        if self.x_embed_scope == "non-thread" and is_thread:
+            return "x_embed_scope_non_thread_only"
+        # Quiet silences queueing/history/watches, not this
+        # deterministic expansion; x_embed.enabled is its switch.
+        if not eff.get("x_embed.enabled", True):
+            return "disabled"
+        return None
+
+    def _x_api(self, method, *args, **kwargs):
+        """(status, payload, error_name).  Never raises."""
+        fn = getattr(self.api, method, None)
+        if fn is None:
+            return None, None, "missing_method"
+        try:
+            status, payload = fn(*args, **kwargs)
+            return status, payload, None
+        except Exception as e:
+            return None, None, type(e).__name__
+
+    @staticmethod
+    def _x_error_code(payload):
+        if isinstance(payload, dict):
+            code = payload.get("code")
+            if isinstance(code, str) and code:
+                return code[:80]
+        return None
+
+    def _x_api_retry(self, method, *args, retry_unknown=True,
+                     attempts=2, base_delay=0.5, **kwargs):
+        """Bounded retries for 429 (honouring retry_after) and,
+        unless retry_unknown is False, transient 5xx/network
+        failures.  Callers use idempotent operations only (flags
+        PATCH, delete, nonce send, GET).  The suppress PATCH passes
+        retry_unknown=False: a timeout there is judged by
+        re-fetching the original, not by blindly patching again.
+        Fluxer REST intermittently drops connections in bursts
+        (RemoteDisconnected), so read-backs that decide whether a
+        posted card is rolled back retry longer than writes."""
+        status, payload, error = self._x_api(method, *args, **kwargs)
+        for attempt in range(attempts):
+            delay = None
+            if status == 429 and isinstance(payload, dict):
+                retry_after = payload.get("retry_after")
+                if isinstance(retry_after, (int, float)) \
+                        and not isinstance(retry_after, bool) \
+                        and 0 <= retry_after <= 30:
+                    delay = float(retry_after)
+            elif retry_unknown and (
+                    status is None or (isinstance(status, int)
+                                       and status >= 500)):
+                delay = base_delay * (2 ** attempt)
+            if delay is None or self.stop.is_set():
+                break
+            self.stop.wait(delay)
+            status, payload, error = self._x_api(
+                method, *args, **kwargs)
+        return status, payload, error
+
+    def _x_embed_fetch_guild(self, guild_id):
+        status, payload, _error = self._x_api("get_guild", guild_id)
+        if status == 200 and isinstance(payload, dict):
+            payload = dict(payload)
+            payload.setdefault("id", guild_id)
+            self.note_guild(payload)
+            return True
+        return False
+
+    def _x_embed_fetch_roles(self, guild_id):
+        status, payload, _error = self._x_api(
+            "list_guild_roles", guild_id)
+        if status != 200 or not isinstance(payload, list):
+            return False
+        roles = {}
+        for role in payload:
+            if isinstance(role, dict) and role.get("id") is not None:
+                try:
+                    roles[str(role["id"])] = int(
+                        role.get("permissions") or 0)
+                except (TypeError, ValueError):
+                    roles[str(role["id"])] = 0
+        if roles:
+            self.guilds.setdefault(str(guild_id), {})["roles"] = roles
+            return True
+        return False
+
+    def _x_embed_fetch_channel(self, channel_id, guild_id=None):
+        status, payload, _error = self._x_api(
+            "get_channel", channel_id)
+        if status == 200 and isinstance(payload, dict):
+            self.note_channel(payload, guild_id=guild_id)
+            return payload
+        return None
+
+    def _x_embed_permission_context(self, record, snapshot):
+        """(reason_or_None, eff).  Fails closed: unknown roles,
+        overwrites or member roles mean do not start.  Missing
+        metadata is fetched once over REST; gateway events keep the
+        caches current after that."""
+        guild_id = snapshot["guild_id"]
+        channel_id = snapshot["channel_id"]
+        channel_type = snapshot["channel_type"]
+        parent_id = snapshot.get("parent_id")
+        if channel_type in THREAD_CHANNEL_TYPES and not parent_id:
+            parent_id = self.thread_parent(channel_id, fetch=True)
+            snapshot["parent_id"] = parent_id
+            if parent_id:
+                record["parent_id"] = parent_id
+        eff = self._x_embed_settings(snapshot)
+        reason = self._x_embed_basic_reason(
+            snapshot, eff,
+            ignore_suppress=bool(record.get("suppress_set_by_bot")))
+        if reason:
+            return reason, eff
+        if channel_type in THREAD_CHANNEL_TYPES:
+            meta = self.channel_meta_for(channel_id)
+            if meta is None:
+                self._x_embed_fetch_channel(channel_id, guild_id)
+                meta = self.channel_meta_for(channel_id)
+                if meta and meta.get("parent_id") and not parent_id:
+                    parent_id = meta["parent_id"]
+                    snapshot["parent_id"] = parent_id
+                    record["parent_id"] = parent_id
+                    eff = self._x_embed_settings(snapshot)
+                    reason = self._x_embed_basic_reason(
+                        snapshot, eff, ignore_suppress=bool(
+                            record.get("suppress_set_by_bot")))
+                    if reason:
+                        return reason, eff
+            if meta and (meta.get("archived") or meta.get("locked")):
+                return "thread_archived_or_locked", eff
+            if not parent_id:
+                return "permissions_unknown", eff
+        entry = self.guilds.get(str(guild_id)) or {}
+        if not entry.get("owner_id") or "roles" not in entry:
+            self._x_embed_fetch_guild(guild_id)
+            entry = self.guilds.get(str(guild_id)) or {}
+        if "roles" not in entry:
+            self._x_embed_fetch_roles(guild_id)
+            entry = self.guilds.get(str(guild_id)) or {}
+        if not entry.get("owner_id") or "roles" not in entry:
+            return "permissions_unknown", eff
+        author_role_ids = snapshot.get("author_role_ids")
+        if author_role_ids is None \
+                and snapshot["author_id"] != entry.get("owner_id"):
+            status, payload, _error = self._x_api(
+                "get_guild_member", guild_id, snapshot["author_id"])
+            if status == 200 and isinstance(payload, dict) \
+                    and isinstance(payload.get("roles"), list):
+                author_role_ids = [
+                    str(role_id) for role_id in payload["roles"]
+                    if fxembeds.is_snowflake(role_id)]
+                snapshot["author_role_ids"] = author_role_ids
+            else:
+                return "permissions_unknown", eff
+        bot_role_ids = self.bot_role_ids(guild_id)
+        if bot_role_ids is None and self.bot_id != entry.get("owner_id"):
+            self._refresh_bot_roles(guild_id, force=True)
+            bot_role_ids = self.bot_role_ids(guild_id)
+            if bot_role_ids is None:
+                return "permissions_unknown", eff
+        overwrite_channel = parent_id \
+            if channel_type in THREAD_CHANNEL_TYPES else channel_id
+        meta = self.channel_meta_for(overwrite_channel)
+        if meta is None or meta.get("permission_overwrites") is None:
+            self._x_embed_fetch_channel(overwrite_channel, guild_id)
+            meta = self.channel_meta_for(overwrite_channel)
+        overwrites = meta.get("permission_overwrites") if meta else None
+        if overwrites is None:
+            return "permissions_unknown", eff
+
+        def compute():
+            current = self.guilds.get(str(guild_id)) or {}
+            author_perms = fxembeds.compute_permissions(
+                guild_id, current.get("owner_id"),
+                snapshot["author_id"], author_role_ids or [],
+                current.get("roles") or {}, overwrites)
+            bot_perms = fxembeds.compute_permissions(
+                guild_id, current.get("owner_id"), self.bot_id,
+                sorted(bot_role_ids or []),
+                current.get("roles") or {}, overwrites)
+            return author_perms, bot_perms
+
+        author_perms, bot_perms = compute()
+        if author_perms is None or bot_perms is None:
+            # A held role may be missing from a stale cache.
+            if self._x_embed_fetch_roles(guild_id):
+                author_perms, bot_perms = compute()
+        if author_perms is None or bot_perms is None:
+            return "permissions_unknown", eff
+        if not author_perms & PERM_EMBED_LINKS:
+            return "author_missing_EMBED_LINKS", eff
+        missing = fxembeds.missing_permission_names(
+            bot_perms, fxembeds.required_bot_permissions(channel_type))
+        if missing:
+            return "bot_missing_" + ",".join(missing), eff
+        return None, eff
+
+    def _x_embed_new_record(self, snapshot, generation, now=None):
+        now = time.time() if now is None else now
+        target = snapshot.get("target") or {}
+        return {
+            "source_id": snapshot["source_id"],
+            "guild_id": snapshot["guild_id"],
+            "channel_id": snapshot["channel_id"],
+            "channel_type": snapshot["channel_type"],
+            "parent_id": snapshot.get("parent_id"),
+            "author_id": snapshot["author_id"],
+            "content_hash": snapshot["content_hash"],
+            "target_url": target.get("target_url"),
+            "bot_message_id": None,
+            "status": "processing",
+            "phase": "claimed",
+            "generation": generation,
+            "suppress_set_by_bot": False,
+            "source_flags": snapshot.get("flags", 0),
+            "created_at": now,
+            "updated_at": now,
+            "completed_at": None,
+            "last_verified_at": None,
+            "failure_reason": None,
+        }
+
+    def _x_embed_finish(self, record, status, reason=None,
+                        phase="done"):
+        record = dict(record)
+        record["status"] = status
+        record["phase"] = phase
+        record["failure_reason"] = reason
+        record["completed_at"] = time.time() \
+            if status in ("active", "failed", "inactive") else None
+        if status == "active":
+            record["last_verified_at"] = time.time()
+        saved = self._x_embed_save_record(record)
+        return saved or record
+
+    def _x_embed_delete_bot(self, record):
+        """True when the bot post is gone (or never existed)."""
+        bot_message_id = record.get("bot_message_id")
+        if not bot_message_id:
+            return True
+        status, payload, error = self._x_api_retry(
+            "delete_message", record["channel_id"], bot_message_id)
+        if status in (200, 204, 404):
+            return True
+        if status is None or (isinstance(status, int)
+                              and status >= 500):
+            # Timeout/unknown: confirm by re-fetching before
+            # deciding the post still exists.
+            get_status, _payload, _error = self._x_api(
+                "get_message", record["channel_id"], bot_message_id)
+            if get_status == 404:
+                return True
+            if get_status == 200:
+                status, payload, error = self._x_api(
+                    "delete_message", record["channel_id"],
+                    bot_message_id)
+                if status in (200, 204, 404):
+                    return True
+        log("x-embed: deleting bot post %s for source %s failed "
+            "(%s %s)" % (bot_message_id, record["source_id"],
+                         status or error,
+                         self._x_error_code(payload) or ""))
+        return False
+
+    def _x_embed_unset_suppress(self, record):
+        """Clear only a suppress flag this bot set.  True when the
+        original is known not to carry our flag any more."""
+        if not record.get("suppress_set_by_bot"):
+            return True
+        status, payload, _error = self._x_api(
+            "get_message", record["channel_id"], record["source_id"])
+        if status == 404:
+            return True
+        if status != 200 or not isinstance(payload, dict):
+            return False
+        flags = payload.get("flags")
+        if not isinstance(flags, int) \
+                or not flags & MESSAGE_FLAG_SUPPRESS_EMBEDS:
+            return True
+        status, _payload, _error = self._x_api_retry(
+            "modify_message_flags", record["channel_id"],
+            record["source_id"],
+            flags & ~MESSAGE_FLAG_SUPPRESS_EMBEDS)
+        if status == 200:
+            return True
+        if status is None or (isinstance(status, int)
+                              and status >= 500):
+            get_status, get_payload, _error = self._x_api(
+                "get_message", record["channel_id"],
+                record["source_id"])
+            if get_status == 404:
+                return True
+            if get_status == 200 and isinstance(get_payload, dict):
+                get_flags = get_payload.get("flags")
+                return not isinstance(get_flags, int) \
+                    or not get_flags & MESSAGE_FLAG_SUPPRESS_EMBEDS
+        return False
+
+    def _x_embed_cleanup_old(self, record, unset=True):
+        """Delete the old bot post, then clear our suppress flag.
+        Returns (ok, record).  On failure the record is left in
+        cleanup_pending for the recovery sweep; the flag is not
+        cleared while the bot card still exists (that would show
+        both cards)."""
+        record = dict(record)
+        if not self._x_embed_delete_bot(record):
+            record["status"] = "processing"
+            record["phase"] = "cleanup_pending"
+            record["failure_reason"] = "bot_delete_failed"
+            saved = self._x_embed_save_record(record)
+            return False, saved or record
+        record["bot_message_id"] = None
+        if unset and not self._x_embed_unset_suppress(record):
+            record["status"] = "processing"
+            record["phase"] = "cleanup_pending"
+            record["failure_reason"] = "suppress_unset_failed"
+            saved = self._x_embed_save_record(record)
+            return False, saved or record
+        if unset:
+            record["suppress_set_by_bot"] = False
+        return True, record
+
+    @staticmethod
+    def _x_embed_suppress_may_be_ours(record):
+        """A suppress PATCH has been attempted and its outcome may
+        not be settled yet, so a suppress flag on the original may
+        be ours even though suppress_set_by_bot is still false.
+        This is independent of whether the bot post still exists."""
+        return bool(record.get("suppress_set_by_bot")) or \
+            record.get("phase") in ("suppressing", "suppress_unknown")
+
+    def _x_embed_finish_bot_deleted(self, record):
+        """The bot post is gone: never recreate it.  If a suppress
+        PATCH may have landed, claim the flag for cleanup so the
+        original card is restored instead of being left suppressed
+        with no vxTwitter card beside it."""
+        record = dict(record)
+        record["bot_message_id"] = None
+        if self._x_embed_suppress_may_be_ours(record):
+            record["suppress_set_by_bot"] = True
+        ok, record = self._x_embed_cleanup_old(record, unset=True)
+        if not ok:
+            return record
+        record = self._x_embed_finish(
+            record, "inactive", "bot_post_deleted")
+        log("x-embed: source %s bot post deleted; expansion "
+            "inactive and suppress flag cleared if it was ours"
+            % record["source_id"])
+        return record
+
+    def _x_embed_rollback(self, record, reason, status="failed",
+                          claim_suppress=False):
+        record = dict(record)
+        if claim_suppress:
+            record["suppress_set_by_bot"] = True
+        ok, record = self._x_embed_cleanup_old(record, unset=True)
+        if not ok:
+            record["failure_reason"] = reason
+            self._x_embed_save_record(record)
+            log("x-embed: source %s rolled back (%s) but cleanup "
+                "is pending" % (record["source_id"], reason))
+            return record
+        record = self._x_embed_finish(record, status, reason)
+        log("x-embed: source %s not expanded (%s)"
+            % (record["source_id"], reason))
+        return record
+
+    def _x_embed_wait_embed(self, record, wait_seconds):
+        """True confirmed, False timed out, None invalidated."""
+        live = self._x_embed_live_get(record["source_id"])
+        if live.get("embed_confirmed") \
+                and live.get("generation") == record["generation"]:
+            return True
+        deadline = time.monotonic() + max(0.0, float(wait_seconds))
+        with self._x_embed_cond:
+            while True:
+                live = self._x_embed_live.get(
+                    record["source_id"]) or {}
+                if live.get("generation") == record["generation"]:
+                    if live.get("embed_confirmed"):
+                        return True
+                    if live.get("invalidated_reason") \
+                            or live.get("bot_deleted") \
+                            or live.get("source_deleted"):
+                        return None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or self.stop.is_set():
+                    return False
+                self._x_embed_cond.wait(min(remaining, 0.5))
+
+    def _x_embed_suppress_and_finish(self, record, snapshot, eff,
+                                     suppress_may_be_ours=False):
+        """Card confirmed: re-fetch the original, verify it is still
+        the same eligible message, then flags-only PATCH.  Returns
+        the final/pending record."""
+        source_id = record["source_id"]
+        status, payload, error = self._x_api_retry(
+            "get_message", record["channel_id"], source_id,
+            attempts=5, base_delay=1.0)
+        if status == 404:
+            ok, record = self._x_embed_cleanup_old(
+                record, unset=False)
+            if ok:
+                self._x_embed_remove_record(source_id)
+                log("x-embed: source %s gone before suppress; "
+                    "bot post removed" % source_id)
+            return record
+        if status != 200 or not isinstance(payload, dict):
+            return self._x_embed_rollback(
+                record, "source_refetch_failed_%s"
+                % (status or error),
+                claim_suppress=suppress_may_be_ours)
+        fetched = self._x_embed_snapshot(
+            dict(payload, guild_id=record["guild_id"]),
+            channel_type=record["channel_type"],
+            parent_id=record.get("parent_id"),
+            category_id=snapshot.get("category_id"))
+        if fetched["author_id"] != record["author_id"] \
+                or fetched["channel_id"] != record["channel_id"]:
+            return self._x_embed_rollback(
+                record, "source_identity_changed",
+                claim_suppress=suppress_may_be_ours)
+        if fetched["content_hash"] != record["content_hash"]:
+            # Edited during processing (the update event may still
+            # be queued behind this worker): roll this generation
+            # back.  Only a changed target is judged again; a
+            # comment-only edit ends this generation.
+            same_target = bool(
+                fetched.get("target")
+                and fetched["target"]["target_url"]
+                == record.get("target_url"))
+            record = self._x_embed_rollback(
+                record, "source_edited_during_processing",
+                claim_suppress=suppress_may_be_ours)
+            if record.get("phase") == "cleanup_pending":
+                return record
+            if same_target:
+                record["content_hash"] = fetched["content_hash"]
+                record["source_flags"] = fetched["flags"]
+                return self._x_embed_finish(
+                    record, "inactive",
+                    "source_edited_during_processing")
+            return self._x_embed_rejudge_locked(
+                fetched, old_record=record)
+        live = self._x_embed_live_get(source_id)
+        if live.get("generation") == record["generation"] and (
+                live.get("invalidated_reason")
+                or live.get("bot_deleted")
+                or live.get("source_deleted")):
+            return self._x_embed_rollback(
+                record, live.get("invalidated_reason")
+                or "invalidated_during_processing",
+                claim_suppress=suppress_may_be_ours)
+        eff = self._x_embed_settings(fetched)
+        if not eff.get("x_embed.enabled", True):
+            return self._x_embed_rollback(
+                record, "disabled", status="inactive",
+                claim_suppress=suppress_may_be_ours)
+        flags = fetched["flags"]
+        record["source_flags"] = flags
+        if flags & MESSAGE_FLAG_SUPPRESS_EMBEDS:
+            if record.get("suppress_set_by_bot") \
+                    or suppress_may_be_ours:
+                record["suppress_set_by_bot"] = True
+                record = self._x_embed_finish(record, "active")
+                log("x-embed: source %s expanded (bot post %s)"
+                    % (source_id, record.get("bot_message_id")))
+                return record
+            return self._x_embed_rollback(
+                record, "source_suppressed_during_processing",
+                status="inactive")
+        if fetched["author_bot"] or fetched["webhook_id"] \
+                or fetched["type"] not in (0, 19) \
+                or flags & MESSAGE_FLAG_IS_CROSSPOST \
+                or not fetched["target"] \
+                or fetched["target"]["target_url"] \
+                != record["target_url"]:
+            return self._x_embed_rollback(
+                record, "source_no_longer_eligible",
+                claim_suppress=suppress_may_be_ours)
+        record["status"] = "processing"
+        record["phase"] = "suppressing"
+        record = self._x_embed_save_record(record) or record
+        status, payload, error = self._x_api_retry(
+            "modify_message_flags", record["channel_id"], source_id,
+            flags | MESSAGE_FLAG_SUPPRESS_EMBEDS,
+            retry_unknown=False)
+        if status == 200:
+            record["suppress_set_by_bot"] = True
+            if isinstance(payload, dict) \
+                    and isinstance(payload.get("flags"), int):
+                record["source_flags"] = payload["flags"]
+            else:
+                record["source_flags"] = \
+                    flags | MESSAGE_FLAG_SUPPRESS_EMBEDS
+            record = self._x_embed_finish(record, "active")
+            log("x-embed: source %s expanded (bot post %s)"
+                % (source_id, record.get("bot_message_id")))
+            return record
+        if status is None or (isinstance(status, int)
+                              and status >= 500):
+            # Timeout/unknown: the PATCH may have landed.  Re-fetch
+            # and judge from the original's actual flags.
+            record["phase"] = "suppress_unknown"
+            record = self._x_embed_save_record(record) or record
+            get_status, get_payload, _error = self._x_api_retry(
+                "get_message", record["channel_id"], source_id,
+                attempts=5, base_delay=1.0)
+            if get_status == 200 and isinstance(get_payload, dict):
+                get_flags = get_payload.get("flags")
+                get_hash = fxembeds.content_hash(
+                    get_payload.get("content")
+                    if isinstance(get_payload.get("content"), str)
+                    else "")
+                if isinstance(get_flags, int) \
+                        and get_flags & MESSAGE_FLAG_SUPPRESS_EMBEDS \
+                        and get_hash == record["content_hash"]:
+                    record["suppress_set_by_bot"] = True
+                    record["source_flags"] = get_flags
+                    record = self._x_embed_finish(record, "active")
+                    log("x-embed: source %s expanded after suppress "
+                        "timeout (bot post %s)"
+                        % (source_id, record.get("bot_message_id")))
+                    return record
+                # The PATCH may still land after this re-fetch;
+                # claiming the flag lets cleanup clear it if it
+                # appears by the time cleanup re-reads the source.
+                return self._x_embed_rollback(
+                    record, "suppress_not_applied",
+                    claim_suppress=True)
+            if get_status == 404:
+                ok, record = self._x_embed_cleanup_old(
+                    record, unset=False)
+                if ok:
+                    self._x_embed_remove_record(source_id)
+                return record
+            log("x-embed: source %s suppress outcome unknown; "
+                "recovery will re-check" % source_id)
+            return record
+        code = self._x_error_code(payload)
+        return self._x_embed_rollback(
+            record, "suppress_rejected_%s%s"
+            % (status, "_" + code if code else ""),
+            claim_suppress=suppress_may_be_ours)
+
+    def _x_embed_process_locked(self, source_id, generation,
+                                snapshot=None):
+        record, error = self._x_embed_record(source_id)
+        if error or record is None \
+                or record["generation"] != generation \
+                or record["status"] != "processing":
+            return record
+        if record.get("phase") == "cleanup_pending":
+            return self._x_embed_recover_locked(source_id)
+        self._x_embed_signal(
+            source_id, generation=generation,
+            embed_confirmed=bool(
+                self._x_embed_live_get(source_id).get(
+                    "embed_confirmed")
+                and self._x_embed_live_get(source_id).get(
+                    "generation") == generation))
+        if snapshot is None:
+            status, payload, error_name = self._x_api(
+                "get_message", record["channel_id"], source_id)
+            if status == 404:
+                ok, record = self._x_embed_cleanup_old(
+                    record, unset=False)
+                if ok:
+                    self._x_embed_remove_record(source_id)
+                return record
+            if status != 200 or not isinstance(payload, dict):
+                record["phase"] = "checking"
+                record["failure_reason"] = \
+                    "source_refetch_failed_%s" % (status or error_name)
+                return self._x_embed_save_record(record) or record
+            snapshot = self._x_embed_snapshot(
+                dict(payload, guild_id=record["guild_id"]),
+                channel_type=record["channel_type"],
+                parent_id=record.get("parent_id"))
+        if snapshot["content_hash"] != record["content_hash"] \
+                or snapshot["author_id"] != record["author_id"] \
+                or snapshot["channel_id"] != record["channel_id"]:
+            same_target = bool(
+                snapshot.get("target")
+                and snapshot["target"]["target_url"]
+                == record.get("target_url")
+                and snapshot["author_id"] == record["author_id"]
+                and snapshot["channel_id"] == record["channel_id"])
+            record = self._x_embed_rollback(
+                record, "source_edited_during_processing",
+                claim_suppress=self._x_embed_suppress_may_be_ours(
+                    record))
+            if record.get("phase") == "cleanup_pending":
+                return record
+            if same_target:
+                record["content_hash"] = snapshot["content_hash"]
+                record["source_flags"] = snapshot["flags"]
+                return self._x_embed_finish(
+                    record, "inactive",
+                    "source_edited_during_processing")
+            return self._x_embed_rejudge_locked(
+                snapshot, old_record=record)
+        live = self._x_embed_live_get(source_id)
+        if live.get("generation") == generation and (
+                live.get("invalidated_reason")
+                or live.get("source_deleted")):
+            return self._x_embed_rollback(
+                record, live.get("invalidated_reason")
+                or "source_deleted",
+                claim_suppress=self._x_embed_suppress_may_be_ours(
+                    record))
+        suppress_recovery = record.get("phase") in (
+            "suppressing", "suppress_unknown")
+        if not suppress_recovery:
+            record["phase"] = "checking"
+            record = self._x_embed_save_record(record) or record
+            reason, eff = self._x_embed_permission_context(
+                record, snapshot)
+        else:
+            # The card was already confirmed and the suppress PATCH
+            # may have landed before a crash; suppress_and_finish
+            # re-fetches and judges the actual flags.  Do not treat
+            # our own suppress flag as a fresh exclusion here.
+            reason, eff = None, self._x_embed_settings(snapshot)
+        if record.get("parent_id") != snapshot.get("parent_id"):
+            record["parent_id"] = snapshot.get("parent_id")
+        if reason:
+            status = "inactive" if reason in (
+                "disabled", "embeds_suppressed",
+                "thread_archived_or_locked") else "failed"
+            return self._x_embed_rollback(record, reason,
+                                          status=status)
+        record = self._x_embed_save_record(record) or record
+        if suppress_recovery and not record.get("bot_message_id"):
+            # The card post disappeared while the suppress outcome
+            # was unsettled.  Do not send a replacement and do not
+            # judge our possibly-ours flag as a pre-existing
+            # exclusion; restore the original and end inactive.
+            return self._x_embed_finish_bot_deleted(record)
+        wait_seconds = eff.get("x_embed.wait_seconds", 5)
+        bot_message_id = record.get("bot_message_id")
+        embeds_confirmed = False
+        if bot_message_id:
+            status, payload, _error = self._x_api(
+                "get_message", record["channel_id"], bot_message_id)
+            if status == 404:
+                return self._x_embed_finish_bot_deleted(record)
+            if status == 200 and isinstance(payload, dict) \
+                    and isinstance(payload.get("embeds"), list) \
+                    and payload["embeds"]:
+                embeds_confirmed = True
+        else:
+            live = self._x_embed_live_get(source_id)
+            if live.get("generation") == generation and (
+                    live.get("invalidated_reason")
+                    or live.get("source_deleted")):
+                return self._x_embed_rollback(
+                    record, live.get("invalidated_reason")
+                    or "source_deleted")
+            record["phase"] = "sending"
+            record = self._x_embed_save_record(record) or record
+            nonce = "xemb-%s-%d" % (source_id, generation)
+            status, payload, error_name = self._x_api_retry(
+                "send_message", record["channel_id"],
+                record["target_url"], None, nonce)
+            if status not in (200, 201) \
+                    or not isinstance(payload, dict) \
+                    or not payload.get("id"):
+                if status is None or (isinstance(status, int)
+                                      and status >= 500):
+                    # The nonce makes a later retry return the same
+                    # message if this attempt actually landed.
+                    record["phase"] = "send_unknown"
+                    record["failure_reason"] = \
+                        "send_outcome_unknown_%s" \
+                        % (status or error_name)
+                    log("x-embed: source %s send outcome unknown; "
+                        "recovery will retry with the same nonce"
+                        % source_id)
+                    return self._x_embed_save_record(record) or record
+                code = self._x_error_code(payload)
+                return self._x_embed_rollback(
+                    record, "send_rejected_%s%s"
+                    % (status, "_" + code if code else ""))
+            author = payload.get("author") or {}
+            if str(author.get("id") or "") != self.bot_id \
+                    or str(payload.get("channel_id") or "") \
+                    != record["channel_id"] \
+                    or payload.get("content") != record["target_url"] \
+                    or payload.get("message_reference") \
+                    or (payload.get("nonce") is not None
+                        and str(payload.get("nonce")) != nonce):
+                return self._x_embed_rollback(
+                    record, "send_response_mismatch")
+            record["bot_message_id"] = str(payload["id"])
+            record["phase"] = "waiting_embed"
+            record = self._x_embed_save_record(record) or record
+            self._x_embed_signal(
+                source_id, generation=generation,
+                bot_message_id=record["bot_message_id"])
+            embeds_confirmed = isinstance(
+                payload.get("embeds"), list) and bool(payload["embeds"])
+        if not embeds_confirmed:
+            record["phase"] = "waiting_embed"
+            record = self._x_embed_save_record(record) or record
+            waited = self._x_embed_wait_embed(record, wait_seconds)
+            if waited is None:
+                live = self._x_embed_live_get(source_id)
+                return self._x_embed_rollback(
+                    record, live.get("invalidated_reason")
+                    or "invalidated_during_processing")
+            if not waited:
+                status, payload, _error = self._x_api_retry(
+                    "get_message", record["channel_id"],
+                    record["bot_message_id"],
+                    attempts=5, base_delay=1.0)
+                if status == 404:
+                    return self._x_embed_finish_bot_deleted(record)
+                if status != 200 or not isinstance(payload, dict) \
+                        or not isinstance(payload.get("embeds"), list) \
+                        or not payload["embeds"]:
+                    return self._x_embed_rollback(
+                        record, "card_not_generated",
+                        claim_suppress=suppress_recovery)
+        return self._x_embed_suppress_and_finish(
+            record, snapshot, eff,
+            suppress_may_be_ours=suppress_recovery)
+
+    def _x_embed_rejudge_locked(self, snapshot, old_record=None,
+                                receipt_time=None):
+        """Judge an edited/recovered message version.  Caller holds
+        the per-source lock.  Old bot post/flag are cleaned first;
+        a same-content update never restarts processing."""
+        source_id = snapshot["source_id"]
+        if snapshot.get("channel_type") is None \
+                or not snapshot.get("guild_id"):
+            # MESSAGE_UPDATE carries no channel_type; after a
+            # restart the channel may not be in the meta cache yet.
+            self._x_embed_fetch_channel(
+                snapshot["channel_id"], snapshot.get("guild_id"))
+            meta = self.channel_meta_for(snapshot["channel_id"])
+            if meta:
+                if snapshot.get("channel_type") is None:
+                    snapshot["channel_type"] = meta.get("type")
+                if not snapshot.get("guild_id"):
+                    snapshot["guild_id"] = meta.get("guild_id")
+                if not snapshot.get("parent_id"):
+                    snapshot["parent_id"] = meta.get("parent_id")
+        if old_record is None:
+            old_record, error = self._x_embed_record(source_id)
+            if error:
+                return None
+        if old_record is not None \
+                and old_record["content_hash"] \
+                == snapshot["content_hash"]:
+            record = dict(old_record)
+            record["source_flags"] = snapshot["flags"]
+            if not snapshot["flags"] & MESSAGE_FLAG_SUPPRESS_EMBEDS:
+                record["suppress_set_by_bot"] = False
+            return self._x_embed_save_record(record) or record
+        if old_record is not None and snapshot.get("target") \
+                and snapshot["target"]["target_url"] \
+                == old_record.get("target_url") and (
+                    old_record["status"] in ("active", "failed")
+                    or (old_record["status"] == "inactive"
+                        and old_record.get("failure_reason")
+                        == "bot_post_deleted")):
+            # Comment-only edit: the target did not change, so an
+            # active expansion stays as it is and a failed/deleted
+            # one is not retried.  Only the hash/flags move.
+            record = dict(old_record)
+            record["content_hash"] = snapshot["content_hash"]
+            record["source_flags"] = snapshot["flags"]
+            if not snapshot["flags"] & MESSAGE_FLAG_SUPPRESS_EMBEDS:
+                record["suppress_set_by_bot"] = False
+            return self._x_embed_save_record(record) or record
+        if old_record is None:
+            # No baseline: only a fresh content edit counts.  An
+            # embed/flag update on an old message (edited_timestamp
+            # absent or stale) must not start expansion.
+            edited = _parse_iso(snapshot.get("edited_timestamp"))
+            received = receipt_time or snapshot.get("received_at") \
+                or time.time()
+            if edited is None or received - edited > 600:
+                return None
+        generation = (old_record["generation"] + 1) \
+            if old_record else 1
+        # Capture flag ownership before cleanup clears it: the
+        # snapshot still carries our suppress flag, and that alone
+        # must not make the edited message ineligible.
+        ignore_suppress = bool(
+            old_record
+            and self._x_embed_suppress_may_be_ours(old_record))
+        if old_record is not None and (
+                old_record.get("bot_message_id") or ignore_suppress):
+            old_record = dict(old_record)
+            if ignore_suppress:
+                old_record["suppress_set_by_bot"] = True
+            ok, old_record = self._x_embed_cleanup_old(old_record)
+            if not ok:
+                return old_record
+            if ignore_suppress:
+                snapshot = dict(
+                    snapshot,
+                    flags=snapshot["flags"]
+                    & ~MESSAGE_FLAG_SUPPRESS_EMBEDS)
+        eff = self._x_embed_settings(snapshot)
+        reason = self._x_embed_basic_reason(
+            snapshot, eff, ignore_suppress=ignore_suppress)
+        if reason:
+            if old_record is not None:
+                record = dict(old_record)
+                record.update({
+                    "guild_id": snapshot["guild_id"]
+                    or record["guild_id"],
+                    "channel_id": snapshot["channel_id"],
+                    "channel_type": snapshot["channel_type"]
+                    if snapshot["channel_type"] in
+                    fxembeds.GUILD_MESSAGE_CHANNEL_TYPES
+                    else record["channel_type"],
+                    "parent_id": snapshot.get("parent_id"),
+                    "author_id": snapshot["author_id"]
+                    or record["author_id"],
+                    "content_hash": snapshot["content_hash"],
+                    "target_url": (snapshot.get("target") or {}).get(
+                        "target_url"),
+                    "bot_message_id": None,
+                    "generation": generation,
+                    "suppress_set_by_bot": False,
+                    "source_flags": snapshot["flags"],
+                })
+                return self._x_embed_finish(
+                    record, "inactive", reason)
+            return None
+        record = self._x_embed_new_record(snapshot, generation)
+        if old_record is not None:
+            record["created_at"] = old_record.get("created_at") \
+                or record["created_at"]
+        record = self._x_embed_save_record(record) or record
+        self._x_embed_signal(
+            source_id, generation=generation, embed_confirmed=False,
+            invalidated_reason=None, bot_deleted=False,
+            bot_message_id=None)
+        return self._x_embed_process_locked(
+            source_id, generation, snapshot=snapshot)
+
+    def _x_embed_handle_create(self, data, eff, parent_id=None,
+                               category_id=None):
+        """Claim a live MESSAGE_CREATE for expansion.  Normal queue
+        handling continues either way; this only spawns the worker."""
+        if data.get("backfilled"):
+            return False
+        snapshot = self._x_embed_snapshot(
+            data, parent_id=parent_id, category_id=category_id)
+        if self._x_embed_basic_reason(snapshot, eff):
+            return False
+        source_id = snapshot["source_id"]
+        with self._x_embed_lock:
+            store, error = self._x_embed_read_store_locked()
+            if error:
+                return False
+            existing = store["posts"].get(source_id)
+            if existing is not None:
+                if existing["content_hash"] \
+                        == snapshot["content_hash"]:
+                    return False  # duplicate create / already judged
+                # A create replay with different text means an edit
+                # was missed; judge it as an edit, not a second post.
+                seq = self._x_embed_next_seq_locked(source_id)
+                self._x_embed_signal(
+                    source_id, invalidated_reason="edited",
+                    pending_seq=seq)
+                self._x_embed_spawn(
+                    source_id, self._x_embed_edit_locked,
+                    seq, snapshot)
+                return True
+            record = self._x_embed_new_record(snapshot, 1)
+            store["posts"][source_id] = record
+            self._x_embed_write_store_locked(store)
+        self._x_embed_signal(
+            source_id, generation=1, embed_confirmed=False,
+            invalidated_reason=None, bot_deleted=False,
+            source_deleted=False, bot_message_id=None)
+        self._x_embed_spawn(
+            source_id, self._x_embed_process_locked, 1, snapshot)
+        return True
+
+    def _x_embed_next_seq_locked(self, source_id):
+        live = self._x_embed_live.setdefault(str(source_id), {})
+        seq = int(live.get("latest_seq") or 0) + 1
+        live["latest_seq"] = seq
+        return seq
+
+    def _x_embed_note_bot_message(self, data):
+        """MESSAGE_CREATE/UPDATE for our own standalone vxTwitter
+        post: card arrival may beat the send response, so signal by
+        nonce, by known bot-message id, or by the unique in-flight
+        candidate in that channel with that target URL."""
+        message_id = str(data.get("id") or "")
+        channel_id = str(data.get("channel_id") or "")
+        content = data.get("content")
+        if not message_id or not channel_id \
+                or data.get("message_reference"):
+            return False
+        nonce_match = re.fullmatch(
+            r"xemb-([0-9]+)-([0-9]+)",
+            str(data.get("nonce") or ""))
+        source_id = nonce_match.group(1) if nonce_match else ""
+        generation = int(nonce_match.group(2)) \
+            if nonce_match else None
+        self._x_embed_ensure_index()
+        with self._x_embed_lock:
+            if source_id not in self._x_embed_source_ids:
+                source_id = self._x_embed_bot_to_source.get(
+                    message_id) or ""
+            if not source_id:
+                store, error = self._x_embed_read_store_locked()
+                if error:
+                    return False
+                candidates = [
+                    candidate_id
+                    for candidate_id, candidate
+                    in store["posts"].items()
+                    if candidate.get("status") == "processing"
+                    and candidate.get("phase") in (
+                        "sending", "waiting_embed")
+                    and candidate.get("channel_id") == channel_id
+                    and candidate.get("target_url") == content
+                    and candidate.get("bot_message_id") in (
+                        None, message_id)]
+                if len(candidates) == 1:
+                    source_id = candidates[0]
+        if not source_id:
+            return False
+        record, error = self._x_embed_record(source_id)
+        if error or record is None:
+            return False
+        if record.get("channel_id") != channel_id \
+                or content != record.get("target_url"):
+            return False
+        if generation is not None \
+                and generation != record.get("generation"):
+            return False
+        if record.get("bot_message_id") \
+                and record["bot_message_id"] != message_id:
+            return False
+        embeds = data.get("embeds")
+        if isinstance(embeds, list) and embeds:
+            self._x_embed_signal(
+                source_id, generation=record["generation"],
+                bot_message_id=message_id, embed_confirmed=True)
+            return True
+        return False
+
+    def handle_message_update(self, data):
+        """Gateway MESSAGE_UPDATE for X expansion only.  Original
+        embed/flag updates with unchanged text never restart it."""
+        if not isinstance(data, dict) or not data.get("id"):
+            return False
+        author = data.get("author") or {}
+        if str(author.get("id") or "") == self.bot_id:
+            return self._x_embed_note_bot_message(data)
+        source_id = str(data["id"])
+        self._x_embed_ensure_index()
+        with self._x_embed_lock:
+            known = source_id in self._x_embed_source_ids
+        snapshot = self._x_embed_snapshot(data)
+        if not known and not snapshot.get("target"):
+            return False
+        if not known and not snapshot.get("edited_timestamp"):
+            return False
+        if known:
+            record, error = self._x_embed_record(source_id)
+            if error or record is None:
+                return False
+            if record["content_hash"] == snapshot["content_hash"] \
+                    and record.get("source_flags") \
+                    == snapshot["flags"]:
+                return False  # embed/reaction/pin update only
+            snapshot["channel_type"] = record["channel_type"]
+            snapshot["parent_id"] = record.get("parent_id")
+            if not snapshot.get("guild_id"):
+                snapshot["guild_id"] = record["guild_id"]
+        with self._x_embed_lock:
+            seq = self._x_embed_next_seq_locked(source_id)
+            live = self._x_embed_live.setdefault(source_id, {})
+            live["pending_seq"] = seq
+            if known:
+                live["invalidated_reason"] = "edited"
+            self._x_embed_cond.notify_all()
+        self._x_embed_spawn(
+            source_id, self._x_embed_edit_locked, seq, snapshot)
+        return True
+
+    def _x_embed_edit_locked(self, source_id, seq, snapshot):
+        live = self._x_embed_live_get(source_id)
+        if seq < int(live.get("latest_seq") or 0):
+            return None  # a newer edit worker owns the latest text
+        self._x_embed_signal(
+            source_id, pending_seq=None, invalidated_reason=None)
+        return self._x_embed_rejudge_locked(
+            snapshot, receipt_time=snapshot.get("received_at"))
+
+    def handle_message_delete(self, data, bulk=False):
+        """Gateway MESSAGE_DELETE / MESSAGE_DELETE_BULK."""
+        if not isinstance(data, dict):
+            return False
+        ids = data.get("ids") if bulk else [data.get("id")]
+        if not isinstance(ids, list):
+            return False
+        self._x_embed_ensure_index()
+        handled = False
+        for raw_id in ids:
+            message_id = str(raw_id or "")
+            if not message_id:
+                continue
+            with self._x_embed_lock:
+                is_source = message_id in self._x_embed_source_ids
+                bot_source = self._x_embed_bot_to_source.get(
+                    message_id)
+            if is_source:
+                with self._x_embed_lock:
+                    seq = self._x_embed_next_seq_locked(message_id)
+                    live = self._x_embed_live.setdefault(
+                        message_id, {})
+                    live["pending_seq"] = seq
+                    live["source_deleted"] = True
+                    live["invalidated_reason"] = "source_deleted"
+                    self._x_embed_cond.notify_all()
+                self._x_embed_spawn(
+                    message_id, self._x_embed_delete_locked, seq)
+                handled = True
+            elif bot_source:
+                self._x_embed_signal(
+                    bot_source, bot_deleted=True,
+                    bot_deleted_id=message_id)
+                self._x_embed_spawn(
+                    bot_source, self._x_embed_bot_deleted_locked,
+                    message_id)
+                handled = True
+        return handled
+
+    def _x_embed_delete_locked(self, source_id, seq):
+        live = self._x_embed_live_get(source_id)
+        if seq < int(live.get("latest_seq") or 0):
+            return None
+        record, error = self._x_embed_record(source_id)
+        if error or record is None:
+            return None
+        if not self._x_embed_delete_bot(record):
+            record["status"] = "processing"
+            record["phase"] = "cleanup_pending"
+            record["failure_reason"] = "source_deleted_bot_cleanup"
+            return self._x_embed_save_record(record) or record
+        self._x_embed_remove_record(source_id)
+        self._x_embed_signal(
+            source_id, source_deleted=False,
+            invalidated_reason=None, pending_seq=None)
+        log("x-embed: source %s deleted; bot post removed"
+            % source_id)
+        return None
+
+    def _x_embed_bot_deleted_locked(self, source_id, bot_message_id):
+        record, error = self._x_embed_record(source_id)
+        if error or record is None:
+            return None
+        if record.get("bot_message_id") != bot_message_id:
+            return record  # our own rollback, or already replaced
+        if record["status"] == "processing" and record.get(
+                "phase") not in ("suppressing", "suppress_unknown"):
+            # The processing worker is queued behind this lock or
+            # already rolled back; leave its generation to finish.
+            record = dict(record)
+            record["bot_message_id"] = None
+            self._x_embed_signal(source_id, bot_deleted=True)
+            return self._x_embed_save_record(record) or record
+        # Active, or processing with a suppress PATCH possibly
+        # landed: restore the original card and end inactive.
+        self._x_embed_signal(source_id, bot_deleted=True)
+        return self._x_embed_finish_bot_deleted(record)
+
+    def _x_embed_recover_locked(self, source_id):
+        record, error = self._x_embed_record(source_id)
+        if error or record is None:
+            return None
+        if record["status"] == "active":
+            return self._x_embed_verify_locked(source_id)
+        if record["status"] != "processing":
+            return record
+        if record.get("phase") != "cleanup_pending":
+            return self._x_embed_process_locked(
+                source_id, record["generation"])
+        # Cleanup was interrupted: if the original is gone, only
+        # the bot post remains to remove; otherwise clean the old
+        # generation and judge the current text.
+        status, payload, _error = self._x_api(
+            "get_message", record["channel_id"], source_id)
+        if status == 404:
+            if self._x_embed_delete_bot(record):
+                self._x_embed_remove_record(source_id)
+            return None
+        if status != 200 or not isinstance(payload, dict):
+            return record
+        snapshot = self._x_embed_snapshot(
+            dict(payload, guild_id=record["guild_id"]),
+            channel_type=record["channel_type"],
+            parent_id=record.get("parent_id"))
+        if record.get("failure_reason") \
+                == "source_deleted_bot_cleanup":
+            # The delete event was authoritative even if a stale
+            # read still shows the message.
+            if self._x_embed_delete_bot(record):
+                self._x_embed_remove_record(source_id)
+            return None
+        ok, record = self._x_embed_cleanup_old(record)
+        if not ok:
+            return record
+        record = self._x_embed_finish(
+            record, "inactive", record.get("failure_reason"))
+        return self._x_embed_rejudge_locked(
+            snapshot, old_record=record)
+
+    def _x_embed_verify_locked(self, source_id):
+        """Slow reconcile for active records: recover edit/delete
+        events missed while offline.  Disabled scopes are not read;
+        quiet scopes are, because expansion runs there too."""
+        record, error = self._x_embed_record(source_id)
+        if error or record is None or record["status"] != "active":
+            return record
+        snapshot = {
+            "source_id": source_id,
+            "guild_id": record["guild_id"],
+            "channel_id": record["channel_id"],
+            "channel_type": record["channel_type"],
+            "parent_id": record.get("parent_id"),
+            "category_id": None,
+        }
+        eff = self._x_embed_settings(snapshot)
+        if not eff.get("x_embed.enabled", True):
+            record["last_verified_at"] = time.time()
+            return self._x_embed_save_record(record) or record
+        status, payload, _error = self._x_api(
+            "get_message", record["channel_id"], source_id)
+        if status == 404:
+            if self._x_embed_delete_bot(record):
+                self._x_embed_remove_record(source_id)
+                log("x-embed: source %s gone at verify; bot post "
+                    "removed" % source_id)
+            return None
+        if status != 200 or not isinstance(payload, dict):
+            record["last_verified_at"] = time.time()
+            return self._x_embed_save_record(record) or record
+        fetched = self._x_embed_snapshot(
+            dict(payload, guild_id=record["guild_id"]),
+            channel_type=record["channel_type"],
+            parent_id=record.get("parent_id"),
+            category_id=snapshot.get("category_id"))
+        if fetched["content_hash"] != record["content_hash"]:
+            return self._x_embed_rejudge_locked(
+                fetched, old_record=record)
+        record = dict(record)
+        record["source_flags"] = fetched["flags"]
+        if not fetched["flags"] & MESSAGE_FLAG_SUPPRESS_EMBEDS:
+            record["suppress_set_by_bot"] = False
+        bot_message_id = record.get("bot_message_id")
+        if bot_message_id:
+            bot_status, _payload, _error = self._x_api(
+                "get_message", record["channel_id"], bot_message_id)
+            if bot_status == 404:
+                return self._x_embed_finish_bot_deleted(record)
+        record["last_verified_at"] = time.time()
+        return self._x_embed_save_record(record) or record
+
+    def handle_channel_delete_x_embeds(self, channel_id):
+        """A deleted channel/thread takes both messages with it;
+        drop its records (and its threads' records for a parent)."""
+        channel_id = str(channel_id or "")
+        if not channel_id:
+            return False
+        with self._x_embed_lock:
+            store, error = self._x_embed_read_store_locked()
+            if error:
+                return False
+            doomed = [source_id for source_id, record
+                      in store["posts"].items()
+                      if record["channel_id"] == channel_id
+                      or record.get("parent_id") == channel_id]
+            for source_id in doomed:
+                store["posts"].pop(source_id, None)
+                live = self._x_embed_live.setdefault(source_id, {})
+                live["source_deleted"] = True
+                live["invalidated_reason"] = "channel_deleted"
+            if doomed:
+                self._x_embed_write_store_locked(store)
+                self._x_embed_cond.notify_all()
+            return bool(doomed)
+
+    def x_embed_tick(self, now=None):
+        now = time.time() if now is None else now
+        if now - self._x_embed_last_tick < X_EMBED_TICK_SECS:
+            return
+        self._x_embed_last_tick = now
+        if self._x_embed_tick_thread is not None \
+                and self._x_embed_tick_thread.is_alive():
+            return
+        self._x_embed_tick_thread = threading.Thread(
+            target=self._x_embed_tick_run, name="x-embed-tick",
+            daemon=True)
+        self._x_embed_tick_thread.start()
+
+    def _x_embed_tick_run(self):
+        try:
+            with self._x_embed_lock:
+                store, error = self._x_embed_read_store_locked()
+                if error:
+                    return
+                if fxembeds.prune_store(store, time.time()):
+                    store = self._x_embed_write_store_locked(store)
+                records = [dict(record) for record
+                           in store["posts"].values()]
+            now = time.time()
+            verify = []
+            for record in records:
+                source_id = record["source_id"]
+                live = self._x_embed_live_get(source_id)
+                if live.get("worker_active"):
+                    continue
+                if record["status"] == "processing" and now - (
+                        record.get("updated_at") or 0) \
+                        >= X_EMBED_RECOVERY_AGE_SECS:
+                    self._x_embed_spawn(
+                        source_id, self._x_embed_recover_locked)
+                elif record["status"] == "active" and now - (
+                        record.get("last_verified_at")
+                        or record.get("completed_at") or 0) \
+                        >= X_EMBED_VERIFY_SECS:
+                    verify.append(source_id)
+            for source_id in verify[:X_EMBED_VERIFY_PER_TICK]:
+                self._x_embed_spawn(
+                    source_id, self._x_embed_verify_locked)
+            # Live signal state is per-process only; drop entries
+            # whose record is terminal/gone and no worker is using
+            # them, so a long-lived monitor does not accumulate one
+            # entry per expanded message forever.
+            by_id = {record["source_id"]: record
+                     for record in records}
+            with self._x_embed_lock:
+                for source_id, live in list(
+                        self._x_embed_live.items()):
+                    record = by_id.get(source_id)
+                    if not live.get("worker_active") \
+                            and not live.get("pending_seq") and (
+                                record is None or record["status"]
+                                in ("active", "failed", "inactive")):
+                        self._x_embed_live.pop(source_id, None)
+        except Exception as e:
+            log("x-embed: recovery sweep failed (%s)"
+                % type(e).__name__)
 
     # -- reaction roles -----------------------------------------------
     # Panels live in reaction_roles.json (fluxer_reaction_roles.py).
@@ -4957,6 +6659,19 @@ class Monitor:
         channel_id = str(data.get("channel_id") or "")
         guild_id = str(data["guild_id"]) if data.get("guild_id") \
             else None
+        # A lone X status link is a deterministic expansion
+        # candidate (never from backfill: only a live create, or a
+        # later content edit, starts it).  Parsing here only decides
+        # whether a thread parent must be resolved so quiet/settings
+        # scopes are known before anything is claimed.
+        x_candidate = bool(
+            guild_id and not data.get("backfilled")
+            and data.get("channel_type")
+            in fxembeds.GUILD_MESSAGE_CHANNEL_TYPES
+            and not author.get("bot") and not data.get("webhook_id")
+            and author_id != self.bot_id
+            and data.get("type", 0) in (0, 19)
+            and fxembeds.single_x_target(data.get("content")))
         # A thread / forum post inherits its parent channel's
         # settings scope. The parent is cached from thread events;
         # fetch it once only when this message could actually wake
@@ -4973,6 +6688,7 @@ class Monitor:
                 or mentioned_role_ids(data)
                 or str(ref_author) == self.bot_id
                 or parse_settings_command(data.get("content"))
+                or x_candidate
                 or self.follow_ups.active(channel_id, author_id,
                                           now))
             parent_id = self.thread_parent(channel_id,
@@ -4980,8 +6696,10 @@ class Monitor:
             if parent_id:
                 data = dict(data, parent_id=parent_id)
         category_id = None
-        if guild_id and data.get("channel_type") \
-                in GUILD_MESSAGE_CHANNEL_TYPES:
+        if guild_id and (data.get("channel_type")
+                         in GUILD_MESSAGE_CHANNEL_TYPES
+                         or data.get("channel_type")
+                         in fxembeds.GUILD_MESSAGE_CHANNEL_TYPES):
             category_id = self._ensure_channel_category(
                 guild_id, channel_id, parent_channel_id=parent_id)
         eff = self.effective_settings(
@@ -4995,8 +6713,10 @@ class Monitor:
         # cannot surface as context after unquieting.
         history = self.history_cache.history_before(
             channel_id, data.get("id"))
-        if eff["quiet"] and data.get("channel_type") \
-                in SHARED_CHANNEL_TYPES:
+        if eff["quiet"] and (data.get("channel_type")
+                             in SHARED_CHANNEL_TYPES
+                             or data.get("channel_type")
+                             in fxembeds.GUILD_MESSAGE_CHANNEL_TYPES):
             self._note_quiet_message(channel_id, data.get("id"),
                                      now)
             history = []
@@ -5004,6 +6724,14 @@ class Monitor:
             self.history_cache.observe(data)
         if (not author_id or author_id == self.bot_id
                 or data.get("type", 0) not in (0, 19)):
+            if author_id == self.bot_id:
+                # Our vxTwitter post may arrive with its card before
+                # the send response returns.
+                try:
+                    self._x_embed_note_bot_message(data)
+                except Exception as e:
+                    log("x-embed: bot message note failed (%s)"
+                        % type(e).__name__)
             return "ignored"
         # Plugins may only veto/filter here; True/None lets the
         # normal rules (classify, watches, commands) decide.
@@ -5013,6 +6741,16 @@ class Monitor:
         except Exception as e:
             log("plugin on_message pass failed (%s)"
                 % type(e).__name__)
+        if x_candidate:
+            # Side effect only: watches/commands/queueing below
+            # still see the original message exactly as before.
+            try:
+                self._x_embed_handle_create(
+                    data, eff, parent_id=parent_id,
+                    category_id=category_id)
+            except Exception as e:
+                log("x-embed: create claim failed (%s)"
+                    % type(e).__name__)
         # Role-mention wake needs the bot's own roles in this guild;
         # fetch them once (then gateway member updates keep them
         # current) only when a message actually mentions a role.
@@ -5257,11 +6995,13 @@ class Monitor:
             return
         self._quiet_cutoff_saved_at = now
         try:
-            state = read_json(STATE_PATH, {})
+            state_path = self._runtime_path(
+                "STATE_PATH", "state.json")
+            state = read_json(state_path, {})
             if not isinstance(state, dict):
                 state = {}
             state["quiet_history_cutoff"] = dict(self._quiet_cutoff)
-            write_json_atomic(STATE_PATH, state, 0o600)
+            write_json_atomic(state_path, state, 0o600)
         except Exception as e:
             log("quiet cutoff save failed (%s)" % type(e).__name__)
 
@@ -6801,6 +8541,13 @@ class Monitor:
     def _presence_text(self):
         """The publishable presence.status: secret-shaped or
         never-share text is never published (empty instead)."""
+        if self.x_embed_only:
+            text = str(self.config.get("presence_status")
+                       or "").strip()[:128]
+            if text and _secret_hit([text], self.token, None):
+                log("presence.status withheld: secret-shaped text")
+                return ""
+            return text
         eff = self.effective_settings()
         text = (eff["presence.status"] or "").strip()[:128]
         if text and (_secret_hit([text], self.token, None)
@@ -7089,11 +8836,16 @@ class Monitor:
                 self.manga_tick()
             except Exception as e:
                 log("manga tick error: %s" % type(e).__name__)
+            try:
+                self.x_embed_tick()
+            except Exception as e:
+                log("x-embed tick error: %s" % type(e).__name__)
             self.stop.wait(1.0)
 
     # -- missed-message backfill ---------------------------------------
     def _load_gateway_state(self):
-        state = read_json(GATEWAY_STATE_PATH, {})
+        state = read_json(self._runtime_path(
+            "GATEWAY_STATE_PATH", "gateway_state.json"), {})
         if not isinstance(state, dict):
             state = {}
         alive = state.get("alive_at")
@@ -7162,7 +8914,10 @@ class Monitor:
             data = {"alive_at": self._alive_at,
                     "channels": dict(self._channel_marks)}
         try:
-            write_json_atomic(GATEWAY_STATE_PATH, data, 0o600)
+            write_json_atomic(
+                self._runtime_path(
+                    "GATEWAY_STATE_PATH", "gateway_state.json"),
+                data, 0o600)
         except OSError as e:
             log("gateway state write failed (%s)" % type(e).__name__)
 
@@ -7676,6 +9431,12 @@ class Monitor:
                     elif event in ("GUILD_ROLE_CREATE",
                                    "GUILD_ROLE_UPDATE"):
                         self.note_guild_role(data)
+                    elif event == "GUILD_ROLE_UPDATE_BULK":
+                        for role in (data or {}).get("roles") or []:
+                            self.note_guild_role({
+                                "guild_id": (data or {}).get(
+                                    "guild_id"),
+                                "role": role})
                     elif event == "GUILD_ROLE_DELETE":
                         self.note_guild_role(data, deleted=True)
                     elif event == "GUILD_DELETE":
@@ -7687,15 +9448,35 @@ class Monitor:
                                     cid: entry for cid, entry
                                     in self.channel_categories.items()
                                     if entry[0] != gone}
+                                self.channel_meta = {
+                                    cid: meta for cid, meta
+                                    in self.channel_meta.items()
+                                    if meta.get("guild_id") != gone}
                     elif event in ("CHANNEL_CREATE",
                                    "CHANNEL_UPDATE"):
                         self.note_channel(data)
+                    elif event == "CHANNEL_UPDATE_BULK":
+                        for channel in (data or {}).get(
+                                "channels") or []:
+                            self.note_channel(channel)
                     elif event == "CHANNEL_DELETE":
                         self.note_channel(data, deleted=True)
+                        try:
+                            self.handle_channel_delete_x_embeds(
+                                (data or {}).get("id"))
+                        except Exception as e:
+                            log("x-embed: channel delete failed (%s)"
+                                % type(e).__name__)
                     elif event in ("THREAD_CREATE", "THREAD_UPDATE"):
                         self.note_thread(data)
                     elif event == "THREAD_DELETE":
                         self.note_thread(data, deleted=True)
+                        try:
+                            self.handle_channel_delete_x_embeds(
+                                (data or {}).get("id"))
+                        except Exception as e:
+                            log("x-embed: thread delete failed (%s)"
+                                % type(e).__name__)
                     elif event == "THREAD_LIST_SYNC":
                         for thread in (data or {}).get("threads") \
                                 or []:
@@ -7705,6 +9486,25 @@ class Monitor:
                         # burst_loop queues after the quiet wait.
                         if self._note_seen(data):
                             self.handle_message(data)
+                    elif event == "MESSAGE_UPDATE":
+                        try:
+                            self.handle_message_update(data)
+                        except Exception as e:
+                            log("x-embed: message update failed (%s)"
+                                % type(e).__name__)
+                    elif event == "MESSAGE_DELETE":
+                        try:
+                            self.handle_message_delete(data)
+                        except Exception as e:
+                            log("x-embed: message delete failed (%s)"
+                                % type(e).__name__)
+                    elif event == "MESSAGE_DELETE_BULK":
+                        try:
+                            self.handle_message_delete(
+                                data, bulk=True)
+                        except Exception as e:
+                            log("x-embed: bulk delete failed (%s)"
+                                % type(e).__name__)
                     elif event in ("MESSAGE_REACTION_ADD",
                                    "MESSAGE_REACTION_REMOVE",
                                    "MESSAGE_REACTION_REMOVE_ALL",
@@ -7827,18 +9627,19 @@ class GatewayStuck(Exception):
     (they only restart a dead process, never a wedged one)."""
 
 
-def load_config_and_token():
-    with open(os.path.join(CONFIG_DIR, "config.json"),
+def load_config_and_token(config_dir=None):
+    config_dir = config_dir or CONFIG_DIR
+    with open(os.path.join(config_dir, "config.json"),
               encoding="utf-8") as f:
         config = json.load(f)
-    with open(os.path.join(CONFIG_DIR, "bot_token"),
+    with open(os.path.join(config_dir, "bot_token"),
               encoding="utf-8") as f:
         token = f.read().strip()
     if not token:
         raise RuntimeError("bot_token is empty")
     if not config.get("owner_id"):
         raise RuntimeError("config.json has no owner_id; "
-                           "run bin/connect-fluxer.py first")
+                           "run the connect script first")
     return config, token
 
 

@@ -38,3 +38,6 @@ persona_candidates.json
 .seen-persona-candidates-watch
 probe.log
 probe-stall-*.txt
+x_embeds.json
+x-embed-bot-runtime/
+.seen-x-embed-bot-watch

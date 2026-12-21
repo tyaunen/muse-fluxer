@@ -87,6 +87,18 @@ KEY_SPECS = {
                     "scopes": ("global", "guild", "category", "channel")},
     "quiet": {"kind": "bool", "default": False,
               "scopes": ("global", "guild", "category", "channel")},
+    # Expand a lone X/Twitter status link by posting the matching
+    # vxTwitter link and suppressing the original card after the
+    # replacement card is confirmed.  Quiet scopes still expand;
+    # this key is the expansion switch there too.
+    "x_embed.enabled": {"kind": "bool", "default": True,
+                        "scopes": ("global", "guild", "category",
+                                   "channel")},
+    # How long to wait for Fluxer to attach a card to the bot's
+    # vxTwitter post before re-fetching it once and deciding.
+    "x_embed.wait_seconds": {"kind": "int", "min": 1, "max": 30,
+                             "default": 5,
+                             "scopes": ("global",)},
     "privacy.never_share": {"kind": "phrases", "default": [],
                             "scopes": ("global",)},
     "proactive.enabled": {"kind": "bool", "default": False,
@@ -288,10 +300,16 @@ def _normalize(store):
 
 
 class SettingsLock:
-    """Exclusive flock on settings.lock beside the settings file."""
+    """Exclusive flock on settings.lock beside the settings file.
+    An explicit path lets a second bot process (the X-embed-only
+    bot) keep its own settings store instead of sharing the main
+    bot's config directory."""
+
+    def __init__(self, path=None):
+        self._path = path
 
     def __enter__(self):
-        path = settings_path()
+        path = self._path or settings_path()
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         self._f = open(path + ".lock", "a+")
         fcntl.flock(self._f, fcntl.LOCK_EX)
@@ -303,22 +321,22 @@ class SettingsLock:
         return False
 
 
-def load_store():
+def load_store(path=None):
     """Parsed store (defaults when absent/unreadable). Invalid
     values are dropped by _normalize only at scope-shape level;
     effective() re-validates each value it picks up, so a hand-edited
     bad value falls back instead of breaking the monitor. The CLI
     `validate` reports them."""
     try:
-        with open(settings_path(), encoding="utf-8") as f:
+        with open(path or settings_path(), encoding="utf-8") as f:
             return _normalize(json.load(f))
     except (OSError, ValueError):
         return empty_store()
 
 
-def save_store(store):
+def save_store(store, path=None):
     """Atomic write, mode 600. Caller holds SettingsLock."""
-    path = settings_path()
+    path = path or settings_path()
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = "%s.tmp.%d" % (path, os.getpid())
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -505,6 +523,8 @@ def summary_text(eff, guild_id=None, channel_id=None,
             "who.server: %s" % eff["who.server"],
             "media.enabled: %s" % describe_value(
                 "media.enabled", eff["media.enabled"]),
+            "x_embed.enabled: %s" % describe_value(
+                "x_embed.enabled", eff["x_embed.enabled"]),
             "follow_up_seconds: %s" % eff["follow_up_seconds"],
             "(full settings are the owner's to see; ask them, or "
             "DM the bot if you are the owner)"])

@@ -349,6 +349,39 @@ def main(argv=None):
                 ok("%s parses, mode 600" % name)
     except Exception as e:
         problem("manga check failed (%s)" % type(e).__name__)
+    # X link expansion mapping: ids/hashes/target URLs only.
+    try:
+        import fluxer_x_embeds as _fxembeds
+        x_path = os.path.join(PKG_DIR, "x_embeds.json")
+        if not os.path.exists(x_path):
+            ok("x_embeds.json not created yet "
+               "(fine before first X link)")
+        else:
+            mode = stat.S_IMODE(os.stat(x_path).st_mode)
+            with open(x_path, encoding="utf-8") as f:
+                x_raw = json.load(f)
+            x_store = _fxembeds.clean_store(x_raw)
+            raw_posts = x_raw.get("posts") \
+                if isinstance(x_raw, dict) else None
+            if mode & 0o077:
+                problem("x_embeds.json is mode %o, should be 600"
+                        % mode)
+            elif not isinstance(raw_posts, dict) \
+                    or len(x_store["posts"]) != len(raw_posts):
+                problem("x_embeds.json contains malformed "
+                        "record(s); X expansion is paused")
+            else:
+                active = sum(
+                    1 for record in x_store["posts"].values()
+                    if record["status"] == "active")
+                processing = sum(
+                    1 for record in x_store["posts"].values()
+                    if record["status"] == "processing")
+                ok("x_embeds.json valid, mode 600 "
+                   "(%d record(s), %d active, %d processing)"
+                   % (len(x_store["posts"]), active, processing))
+    except Exception as e:
+        problem("x_embeds check failed (%s)" % type(e).__name__)
     for name, seen in (("mention-watch.sh", ".seen-mention-watch"),
                        ("watch-due.sh", ".seen-watch-due"),
                        ("main-relay-watch.sh",
