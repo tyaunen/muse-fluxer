@@ -456,9 +456,10 @@ updates and gives a URL:
    cadence (official display first — 毎週◯曜, 隔週, 次回無料更新日;
    estimate from episode dates only when there is no display,
    and mark it an estimate; unstable/未定 means irregular), any
-   free-reading expiry, and the next check time (JST: known
-   update time + 5 min; regular with unknown time: update day
-   08:00; irregular: tomorrow 08:00). Never conclude from
+   free-reading expiry, and the next check time (every title
+   is checked every 6 hours at 00:30 / 06:30 / 12:30 / 18:30
+   JST whatever its cadence, so the next check is the next
+   such slot). Never conclude from
    search snippets — the official page's display decides.
 3. If it qualifies, register it with a `manga` action on your
    one outbox entry, beside a reply telling them the free
@@ -478,7 +479,7 @@ updates and gives a URL:
               "boundary_note": "第51話以降はチケット",
               "cadence_kind": "regular",
               "cadence_basis": "公式表示：毎週金曜更新",
-              "next_check_at": "2026-12-18T08:00:00+09:00",
+              "next_check_at": "2026-12-12T18:30:00+09:00",
               "expiry_note": ""}}
    ```
 

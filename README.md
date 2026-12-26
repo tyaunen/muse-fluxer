@@ -307,14 +307,17 @@ What works:
   re-verified from the queue item, duplicate URLs and caps are
   enforced, and removal is adder/admin/owner only. The registry
   (`manga_watches.json`, mode 600) holds baseline, cadence,
-  next check (JST: known update time +5 min, else update-day
-  08:00 then daily 08:00, irregular daily 08:00) and failure
+  next check (every title every 6 hours at 00:30 / 06:30 /
+  12:30 / 18:30 JST, whatever its cadence; the registry
+  stores the next slot regardless of the reported time) and
+  failure
   counts. Due checks are issued into `manga_due.json`;
   `hooks/manga-due.sh` (60 s, dedicated checker chat) leases up
   to 10 and wakes the checker (`manga-checker-prompt.md`), which
   reports via `bin/manga-report.py`
   (updated/no-update/completed/excluded/unknown, live nonce
-  required). Unknowns retry next day 08:00 JST and notify once
+  required). Unknowns retry at the next check slot and notify
+  once
   after 3 in a row. An update notification links straight to
   the new free episode's page (same host as the registered
   page; the work page only when the episode has no distinct

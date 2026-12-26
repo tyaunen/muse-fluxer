@@ -21,6 +21,15 @@ YOU MAY ONLY:
   page itself is hard to read), and same-site pages needed
   to judge it (the work page / episode list the URL leads to,
   an RSS feed or 次回更新日 display on that site);
+- fetch the `check_url` feed **directly** with a plain HTTP
+  request (for example `curl -sL -A "Mozilla/5.0" <check_url>`)
+  instead of the text-fetch copy, which can be days stale.
+  This direct fetch is allowed for the `check_url` of the
+  title being checked only — no other URL, no other command
+  beyond reading that one feed. It matters because some
+  feeds (GigaViewer-style) carry a free-reading window per
+  item (`giga:freeTermStartDate` / `freeTermEndDate`), which
+  settles free vs paid without the work page;
 - use the real browser — the `browser.browse` tool, with
   `task_id: "new"` and `sites` set to the registered `url` —
   to view a page when text fetch cannot read its episode list
@@ -76,18 +85,30 @@ it (it should never have been registered).
   omit it only when the episode has no distinct URL of its
   own (a single-page site) or its page is on another host —
   the notification then falls back to the work page.
-- RSS via `check_url`: the newest feed item is the newest
-  published episode, but a feed usually does not say free vs
-  paid. If the newest item is the baseline free episode (or
-  older), that is `no-update`. If a newer episode appears in
-  the feed, confirm on the work page (real browser if needed)
-  whether it is free before reporting `updated`; if free/paid
-  cannot be confirmed, report `unknown` — the fallback
-  re-check will look at it. Never report `updated` from the
-  feed alone. If the newest feed item is *older* than the
-  baseline, the copy you got is stale: that proves nothing,
-  so fall through to the work page / real browser, and report
-  `unknown` if those cannot confirm either.
+- RSS via `check_url`: fetch the feed directly (see above),
+  not through the possibly stale text-fetch copy. The newest
+  feed item is the newest published episode. Some feeds
+  (GigaViewer-style) mark each item's free-reading window
+  with `giga:freeTermStartDate` (and sometimes an end date):
+  an item whose free window has started (and not ended) is
+  free; a newer item with no free window is a paid advance
+  episode. When the feed carries that marking, it settles
+  the judgement by itself: newest free item past the
+  baseline is `updated` (take the episode URL from the feed
+  item's link), newest free item still the baseline is
+  `no-update`. When the feed has no free/paid marking, it
+  does not say free vs paid: if the newest item is the
+  baseline free episode (or older), that is `no-update`; if
+  a newer episode appears, confirm on the work page (real
+  browser if needed) whether it is free before reporting
+  `updated`, and if free/paid cannot be confirmed report
+  `unknown` — never `updated` from an unmarked feed alone.
+  If the newest feed item is *older* than the baseline, the
+  copy you got is stale: that proves nothing, so fall
+  through to the work page / real browser, and report
+  `unknown` if those cannot confirm either. The same
+  fall-through applies when the direct fetch itself fails
+  or returns an access-restriction page.
 - Cadence: official display first (毎週◯曜更新, 隔週, 毎月第◯◯曜,
   次回更新日 / 次回無料更新日; when free and paid updates differ,
   follow the free one). Without a display, estimate from recent
@@ -95,16 +116,13 @@ it (it should never have been registered).
   Unstable intervals, 次回未定, or no readable history means
   irregular (不定期). If history contradicts a weekday label,
   trust history and switch to irregular.
-- Next check time (all JST, send ISO-8601 with `+09:00`):
-  - regular, update time known: that time + 5 minutes on the
-    next update day;
-  - regular, time unknown: 08:00 on the next update day; if
-    this check found no update on/after an expected update day,
-    tomorrow 08:00 (daily 08:00 until confirmed, then back to
-    the next scheduled day);
-  - irregular: tomorrow 08:00.
-  A hiatus notice or a changed 次回更新日 moves the check to
-  match.
+- Next check time: every title is checked every 6 hours, at
+  00:30 / 06:30 / 12:30 / 18:30 JST, whatever its cadence.
+  Send `--next-check-at` as the next such slot strictly after
+  now (ISO-8601 with `+09:00`); the registry stores the next
+  slot regardless, so a cadence-based time is never used.
+  Cadence kind/basis are still recorded as above — they say
+  how the series updates, not when it is checked.
 - Note a free-reading expiry (公開期限) in `--expiry-note` when
   the site has one.
 
@@ -137,8 +155,9 @@ fallback re-check, not announced to the channel.
 - `unknown`: you could not check at all even in the real
   browser (page would not load, access-restriction page,
   structure unreadable this time). No other fields; it retries
-  tomorrow 08:00; the fallback re-check looks at it later
-  the same morning.
+  at the next check slot (00:30 / 06:30 / 12:30 / 18:30 JST),
+  and the fallback re-checks (morning and evening) also look
+  at titles left unknown.
 
 For `updated` / `no-update` also pass what changed:
 `--latest-episode`, `--boundary-note` (where free ends and paid

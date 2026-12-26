@@ -253,19 +253,31 @@ def iso_jst(epoch):
         timespec="seconds")
 
 
-def next_morning_jst(now):
-    """Next 08:00 JST strictly after `now` (epoch)."""
+CHECK_SLOT_HOURS_JST = (0, 6, 12, 18)
+
+
+def next_slot_jst(now):
+    """Next check slot (00:30 / 06:30 / 12:30 / 18:30 JST)
+    strictly after `now` (epoch). Every active title is checked
+    at every slot, whatever its cadence."""
     local = datetime.fromtimestamp(now, JST)
-    candidate = local.replace(hour=8, minute=0, second=0,
-                              microsecond=0)
-    if candidate <= local:
-        candidate += timedelta(days=1)
+    for hour in CHECK_SLOT_HOURS_JST:
+        candidate = local.replace(hour=hour, minute=30, second=0,
+                                  microsecond=0)
+        if candidate > local:
+            return candidate.timestamp()
+    candidate = (local + timedelta(days=1)).replace(
+        hour=CHECK_SLOT_HOURS_JST[0], minute=30, second=0,
+        microsecond=0)
     return candidate.timestamp()
 
 
 def _next_check_ok(epoch, now):
+    # The supplied value is only a plausibility check: the stored
+    # next check is always the next slot (see next_slot_jst), so
+    # a slot less than a minute away must not be refused.
     return epoch is not None \
-        and now + 60 <= epoch <= now + 366 * 86400
+        and now - 3600 <= epoch <= now + 366 * 86400
 
 
 # ------------------------------------------------------------ registry
@@ -522,7 +534,8 @@ def validate_add(raw, now):
         "free_episode_url": episode_url.strip()
         if isinstance(episode_url, str) else "",
         "cadence_kind": cadence,
-        "next_check_at": next_check,
+        # First check at the next slot, whatever was supplied.
+        "next_check_at": next_slot_jst(now),
     }
     for key, limit in (("platform", MAX_PLATFORM),
                        ("latest_episode", MAX_EPISODE),
@@ -706,13 +719,13 @@ def enqueue_notification(store, rec, kind, now, episode_label="",
 
 
 def _unknown(store, rec, now, result="unknown", notify=True):
-    """One inconclusive check: count it, retry tomorrow 08:00 JST,
-    notify once after FAILURE_NOTIFY_AFTER in a row."""
+    """One inconclusive check: count it, retry at the next check
+    slot, notify once after FAILURE_NOTIFY_AFTER in a row."""
     rec["check"] = None
     rec["last_checked_at"] = now
     rec["last_result"] = result
     rec["failure_count"] = int(rec.get("failure_count") or 0) + 1
-    rec["next_check_at"] = next_morning_jst(now)
+    rec["next_check_at"] = next_slot_jst(now)
     if notify and rec["failure_count"] >= FAILURE_NOTIFY_AFTER \
             and not rec["failure_notified"]:
         rec["failure_notified"] = True
@@ -853,7 +866,10 @@ def _apply_outcome(store, rec, outcome, fields, now,
             rec["cadence_basis"] = basis
         if expiry:
             rec["expiry_note"] = expiry
-        rec["next_check_at"] = next_check
+        # Cadence is recorded above, but every title is checked
+        # at every slot: the stored next check is the next slot,
+        # whatever next_check_at the reporter supplied.
+        rec["next_check_at"] = next_slot_jst(now)
         _succeeded(rec, now, outcome)
         return True, "recorded %s for %s" % (outcome, rec["id"])
 

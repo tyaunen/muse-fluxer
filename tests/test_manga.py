@@ -132,9 +132,11 @@ class MangaTest(unittest.TestCase):
         self.assertEqual(rec["free_episode_url"], EP50)
         self.assertEqual(rec["status"], "active")
         self.assertEqual(rec["added_by_id"], "555")
+        # Stored next check is the next slot after NOW
+        # (17:00 -> 18:30), not the supplied cadence-based time.
         self.assertEqual(
             fmanga.iso_jst(rec["next_check_at"]),
-            "2026-12-18T08:00:00+09:00")
+            "2026-12-12T18:30:00+09:00")
 
     def test_add_exactly_once_per_item(self):
         self.add_one()
@@ -426,10 +428,11 @@ class MangaTest(unittest.TestCase):
                 "unknown", {}, now + 60)
             self.assertTrue(ok)
             rec = store["items"][rec["id"]]
-            # Next check is tomorrow 08:00 JST.
+            # Next check is the next 6-hour slot.
             nxt = datetime.fromtimestamp(
                 rec["next_check_at"], fmanga.JST)
-            self.assertEqual((nxt.hour, nxt.minute), (8, 0))
+            self.assertIn(nxt.hour, (0, 6, 12, 18))
+            self.assertEqual(nxt.minute, 30)
             self.assertGreater(rec["next_check_at"], now)
         self.assertEqual(rec["failure_count"], 4)
         failures = [n for n in store["notifications"]
@@ -446,6 +449,20 @@ class MangaTest(unittest.TestCase):
         rec = store["items"][rec["id"]]
         self.assertEqual(rec["failure_count"], 0)
         self.assertFalse(rec["failure_notified"])
+
+    def test_report_next_check_is_next_slot(self):
+        # Whatever next_check_at the reporter supplies, the
+        # stored next check is the next slot after the report.
+        store, rec, due_at = self.due_rec()
+        ok, _ = fmanga.apply_report(
+            store, rec["id"], rec["check"]["nonce"], "no-update",
+            {"next_check_at": "2027-01-08T08:00:00+09:00"},
+            due_at + 60)
+        self.assertTrue(ok)
+        rec = store["items"][rec["id"]]
+        self.assertEqual(
+            rec["next_check_at"],
+            fmanga.next_slot_jst(due_at + 60))
 
     def test_unknown_without_failure_notify_stays_quiet(self):
         store, rec, due_at = self.due_rec()
@@ -630,15 +647,28 @@ class ValidationTest(unittest.TestCase):
             "http://example.com/episode/51", URL))
         self.assertFalse(fmanga.valid_episode_url("", URL))
 
-    def test_next_morning_jst(self):
-        morning = datetime(2026, 12, 12, 7, 0,
+    def test_next_slot_jst(self):
+        cases = [
+            # (now, expected next slot) — strictly after now.
+            ((2026, 12, 12, 0, 29), (12, 0, 30)),
+            ((2026, 12, 12, 0, 30), (12, 6, 30)),
+            ((2026, 12, 12, 6, 30), (12, 12, 30)),
+            ((2026, 12, 12, 12, 29), (12, 12, 30)),
+            ((2026, 12, 12, 17, 0), (12, 18, 30)),
+            ((2026, 12, 12, 18, 30), (13, 0, 30)),
+            ((2026, 12, 12, 18, 31), (13, 0, 30)),
+            ((2026, 12, 12, 23, 59), (13, 0, 30)),
+        ]
+        for now_args, expected in cases:
+            now = datetime(*now_args,
                            tzinfo=fmanga.JST).timestamp()
-        nxt = datetime.fromtimestamp(
-            fmanga.next_morning_jst(morning), fmanga.JST)
-        self.assertEqual((nxt.day, nxt.hour), (12, 8))
-        nxt = datetime.fromtimestamp(
-            fmanga.next_morning_jst(NOW), fmanga.JST)
-        self.assertEqual((nxt.day, nxt.hour), (13, 8))
+            nxt = datetime.fromtimestamp(
+                fmanga.next_slot_jst(now), fmanga.JST)
+            self.assertEqual(
+                (nxt.day, nxt.hour, nxt.minute), expected,
+                now_args)
+            self.assertEqual(nxt.second, 0)
+
 
     def test_notification_text_variants(self):
         base = {"title": "作品", "url": URL, "episode_label": "",

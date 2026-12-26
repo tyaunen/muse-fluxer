@@ -7,11 +7,12 @@ Exact CLI (one call per check in the wake payload's DATA block):
         --nonce <nonce> --outcome updated \\
         --free-episode "第51話" --free-episode-date 2026-12-18 \\
         --free-episode-url https://example.com/episode/51 \\
-        --next-check-at 2026-12-25T08:00:00+09:00
+        --next-check-at 2026-12-25T12:30:00+09:00
 
 Outcomes: updated | no-update | completed | excluded | unknown.
-updated/no-update require --next-check-at (ISO-8601 with offset,
-JST rules in manga-checker-prompt.md); updated also requires
+updated/no-update require --next-check-at (ISO-8601 with offset;
+the next 00:30 / 06:30 / 12:30 / 18:30 JST check slot — the
+registry stores that slot regardless); updated also requires
 --free-episode, and --free-episode-url (the direct link to that
 episode, same host as the registered page) whenever the episode
 has its own URL — the update notification links to it instead of

@@ -495,7 +495,9 @@ public pages (no login/tickets/purchases; criteria in
 `{action: "add", title, platform?, url, free_episode,
 free_episode_date?, free_episode_url?, latest_episode?,
 boundary_note?, cadence_kind: "regular"|"irregular",
-cadence_basis?, next_check_at (ISO, JST rules), expiry_note?}`,
+cadence_basis?, next_check_at (ISO; the next 00:30 / 06:30 /
+12:30 / 18:30 JST check slot — the registry stores that slot
+regardless of the supplied value), expiry_note?}`,
 `{action: "remove", id}`, or `{action: "list"}`. The monitor
 re-verifies author/guild from the item (add: configured-guild
 mention or owner DM, anyone there; remove: adder, guild admin,
@@ -525,7 +527,9 @@ enqueues notifications. Updated advances the baseline (with the
 new episode's direct URL, same host as the registered page,
 when the checker confirmed one) and notifies once per
 title+episode; unknown (or an unreported
-expired check) retries next day 08:00 JST and notifies once
+expired check) retries at the next check slot (every title is
+checked every 6 hours at 00:30 / 06:30 / 12:30 / 18:30 JST,
+whatever its cadence) and notifies once
 after 3 consecutive failures, resetting on success;
 completed/excluded end the title and notify.
 
